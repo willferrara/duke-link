@@ -1,0 +1,30 @@
+[Unit]
+Description=Duke Link Portal (Landing Page, Binary Download & Tauri Updater Manifest)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+WorkingDirectory=/srv/duke-portal
+EnvironmentFile=/etc/duke-portal/portal.env
+ExecStart=/usr/bin/python3 /opt/duke-portal/server.py
+Restart=always
+RestartSec=3
+
+# Sandboxing & hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadOnlyPaths=/opt/duke-portal /etc/duke-portal
+ReadWritePaths=/srv/duke-portal
+
+[Install]
+WantedBy=multi-user.target

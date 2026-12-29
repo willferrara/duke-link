@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use duke_link_client::deeplink::{apply_deep_link_ticket, DeepLinkAction, DeepLinkJoinEvent};
 use duke_link_client::launcher::{
     detect_horizon_installs, detect_minecraft_installs, launch_and_watch_horizon,
     resolve_horizon_layout, spawn_horizon_client, validate_username, DetectedInstall,
@@ -23,7 +24,8 @@ use iroh::SecretKey;
 use serde::Serialize;
 use shared_protocol::allowlist::InviteTicket;
 use shared_protocol::manifest::{DEFAULT_HORIZON_RELEASE_TAG, DEFAULT_HORIZON_REV};
-use tauri::{AppHandle, Emitter, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri_plugin_deep_link::DeepLinkExt;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -173,7 +175,7 @@ async fn get_client_state(state: State<'_, AppState>) -> Result<ClientBootstrapS
     let settings = snapshot_settings(&state)?;
     let profile = snapshot_profile(&state)?;
     let server_name = settings
-        .invite_ticket
+        .effective_invite_ticket(&state.data_dir)
         .as_deref()
         .and_then(|raw| InviteTicket::decode(raw).ok())
         .map(|t| t.server_name);
@@ -280,11 +282,17 @@ async fn ensure_tunnel_started(
     let mut guard = state.tunnel.lock().await;
 
     if let Some(ref handle) = *guard {
-        return Ok((
-            handle.endpoint().clone(),
-            handle.server_addr().clone(),
-            handle.local_addr().to_string(),
-        ));
+        if handle.server_addr().id == server_addr.id {
+            return Ok((
+                handle.endpoint().clone(),
+                handle.server_addr().clone(),
+                handle.local_addr().to_string(),
+            ));
+        }
+    }
+
+    if let Some(old_handle) = guard.take() {
+        old_handle.stop().await;
     }
 
     let bind_addr = format!("127.0.0.1:{local_port}");
@@ -299,12 +307,54 @@ async fn ensure_tunnel_started(
     Ok((ep, addr, local_str))
 }
 
+fn handle_deep_link_url_internal(
+    app: &AppHandle,
+    state: &AppState,
+    raw_url: &str,
+) -> Result<DeepLinkJoinEvent, String> {
+    let mut guard = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_owned())?;
+    let action = apply_deep_link_ticket(&state.data_dir, &mut guard, raw_url)
+        .map_err(|err| err.to_string())?;
+    drop(guard);
+
+    match action {
+        DeepLinkAction::JoinTicket {
+            ticket,
+            server_name,
+        } => {
+            push_diag_log(
+                state,
+                format!("Deep-link joined server '{server_name}' via dukelink://"),
+            );
+            let evt = DeepLinkJoinEvent {
+                ticket,
+                server_name,
+            };
+            let _ = app.emit("deep-link-join", evt.clone());
+            Ok(evt)
+        }
+    }
+}
+
+#[tauri::command]
+fn apply_deep_link_url(
+    url: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DeepLinkJoinEvent, String> {
+    handle_deep_link_url_internal(&app, &state, &url)
+}
+
 #[tauri::command]
 async fn poll_server_status(state: State<'_, AppState>) -> Result<TunnelStatusSnapshot, String> {
     let settings = snapshot_settings(&state)?;
     let client_id = state.secret_key.public().to_string();
 
-    let Some(raw_ticket) = settings.invite_ticket.as_deref() else {
+    let effective_ticket = settings.effective_invite_ticket(&state.data_dir);
+    let Some(raw_ticket) = effective_ticket.as_deref() else {
         return Ok(TunnelStatusSnapshot {
             connected: false,
             local_bind_addr: format!("127.0.0.1:{}", settings.local_mc_port),
@@ -405,15 +455,15 @@ async fn launch_horizon_client(
         .or(settings.direct_server_addr.clone())
     {
         (explicit, "Dukes Horizon MC 26.3".to_owned())
-    } else if let Some(raw_ticket) = settings.invite_ticket.as_deref() {
-        let ticket = InviteTicket::decode(raw_ticket).map_err(|e| e.to_string())?;
+    } else if let Some(raw_ticket) = settings.effective_invite_ticket(&state.data_dir) {
+        let ticket = InviteTicket::decode(&raw_ticket).map_err(|e| e.to_string())?;
         let (_, _, local_bind) =
             ensure_tunnel_started(&state, &ticket, settings.local_mc_port).await?;
         (local_bind, ticket.server_name)
     } else {
         (
             format!("127.0.0.1:{}", settings.local_mc_port),
-            "Dukes Horizon MC 26.3".to_owned(),
+            "Dukes Horizon MC 26.4.1".to_owned(),
         )
     };
 
@@ -440,8 +490,8 @@ fn get_diagnostic_logs(state: State<'_, AppState>) -> Vec<String> {
 async fn sync_and_play(app: AppHandle, state: State<'_, AppState>) -> Result<PlayResult, String> {
     let settings = snapshot_settings(&state)?;
     let profile = snapshot_profile(&state)?;
-    let raw_ticket = settings
-        .invite_ticket
+    let effective_ticket = settings.effective_invite_ticket(&state.data_dir);
+    let raw_ticket = effective_ticket
         .as_deref()
         .ok_or_else(|| "Please save a duke1: invite ticket first".to_owned())?;
     let ticket = InviteTicket::decode(raw_ticket).map_err(|e| e.to_string())?;
@@ -590,10 +640,36 @@ fn main() {
     };
 
     let app = match tauri::Builder::default()
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
+        .setup(|app| {
+            let handle = app.handle().clone();
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                let state = app.state::<AppState>();
+                for url in urls {
+                    if let Err(err) = handle_deep_link_url_internal(&handle, &state, url.as_str()) {
+                        warn!(error = %err, url = %url, "ignored invalid startup deep link");
+                    }
+                }
+            }
+            let handle_for_cb = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                let state = handle_for_cb.state::<AppState>();
+                for url in event.urls() {
+                    if let Err(err) =
+                        handle_deep_link_url_internal(&handle_for_cb, &state, url.as_str())
+                    {
+                        warn!(error = %err, url = %url, "ignored invalid deep link");
+                    }
+                }
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_client_state,
             save_config,
+            apply_deep_link_url,
             poll_server_status,
             launch_horizon_client,
             get_diagnostic_logs,

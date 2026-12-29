@@ -22,10 +22,11 @@ import {
   type TunnelStatusSnapshot,
   invokeCommand,
   isTauriAvailable,
+  listenDeepLinkJoin,
   listenSyncProgress,
 } from "./tauri";
 
-const DEFAULT_REV = "f037744";
+const DEFAULT_REV = "fbf1ec3";
 
 interface ToastMessage {
   id: number;
@@ -86,6 +87,7 @@ export function App() {
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
+    let unlistenDeepLink: (() => void) | null = null;
     let pollTimer: number | null = null;
 
     async function init() {
@@ -119,6 +121,13 @@ export function App() {
           setSyncProgress(evt);
         });
 
+        unlistenDeepLink = await listenDeepLinkJoin((evt) => {
+          setInviteTicket(evt.ticket);
+          setFootnote(`Joined ${evt.server_name} via dukelink:// deep link.`);
+          showToast(`Server updated to ${evt.server_name} via deep link.`, "info");
+          void refreshStatus();
+        });
+
         await refreshStatus();
         pollTimer = window.setInterval(() => {
           void refreshStatus();
@@ -133,11 +142,14 @@ export function App() {
       if (unlisten) {
         unlisten();
       }
+      if (unlistenDeepLink) {
+        unlistenDeepLink();
+      }
       if (pollTimer !== null) {
         window.clearInterval(pollTimer);
       }
     };
-  }, [refreshStatus]);
+  }, [refreshStatus, showToast]);
 
   const isOnline = Boolean(status?.connected && status?.server_online);
   const statusBadgeLabel = isOnline
@@ -362,7 +374,7 @@ export function App() {
                 <Text type="supporting" color="secondary">
                   {status?.last_error ??
                     status?.motd ??
-                    "Horizon MC 26.3 P2P Friend Joiner (Zero Microsoft Login)"}
+                    "Horizon MC 26.4.1 P2P Friend Joiner (Zero Microsoft Login)"}
                 </Text>
               </VStack>
               <Button

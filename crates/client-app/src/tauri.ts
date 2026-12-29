@@ -66,6 +66,11 @@ export interface SyncProgressEvent {
   mbps: number;
 }
 
+export interface DeepLinkJoinEvent {
+  ticket: string;
+  server_name: string;
+}
+
 export interface SyncSummary {
   pack_name: string;
   pack_version: string;
@@ -144,6 +149,20 @@ export async function listenSyncProgress(
     return () => {};
   }
   return events.listen<SyncProgressEvent>("sync-progress", (e) => {
+    if (e && e.payload) {
+      handler(e.payload);
+    }
+  });
+}
+
+export async function listenDeepLinkJoin(
+  handler: (evt: DeepLinkJoinEvent) => void
+): Promise<() => void> {
+  const events = getEventApi();
+  if (!events) {
+    return () => {};
+  }
+  return events.listen<DeepLinkJoinEvent>("deep-link-join", (e) => {
     if (e && e.payload) {
       handler(e.payload);
     }
