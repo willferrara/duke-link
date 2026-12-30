@@ -2,17 +2,25 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use duke_link_client::deeplink::{apply_deep_link_ticket, parse_dukelink_url, DeepLinkAction};
 use duke_link_client::launcher::{
     build_horizon_launch_args, detect_horizon_installs_in, detect_minecraft_installs_in,
-    encode_servers_dat_nbt, resolve_horizon_layout, validate_username, write_local_servers_dat,
-    LauncherKind,
+    encode_servers_dat_nbt, locate_horizon_client, resolve_horizon_layout, validate_username,
+    write_local_servers_dat, LauncherKind,
 };
-use duke_link_client::settings::{load_profile, save_profile_atomic, PlayerProfile};
+use duke_link_client::settings::{
+    load_profile, load_settings, save_profile_atomic, ClientSettings, PlayerProfile,
+};
 use duke_link_client::sync::{
-    map_horizon_target_rel_path, plan_manifest_delta, resolve_safe_instance_path, SyncAction,
+    map_horizon_target_rel_path, plan_manifest_delta, resolve_safe_instance_path,
+    sync_manifest_from_local_pack, SyncAction,
 };
+use iroh::SecretKey;
+use shared_protocol::allowlist::InviteTicket;
 use shared_protocol::config_overlay::BaselineStore;
-use shared_protocol::manifest::{FileEntry, FileRole, PackManifest};
+use shared_protocol::manifest::{
+    build_horizon_pack_manifest, compute_file_blake3, FileEntry, FileRole, PackManifest,
+};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -290,4 +298,168 @@ fn test_horizon_path_mapping_profile_toml_and_launch_args() {
     assert_eq!(args[7], "127.0.0.1:25565");
 
     let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn test_headless_blake3_delta_sync_native_client_and_map_cache() {
+    let pack_dir = make_temp_dir("headless_pack_src");
+    let instance_dir = make_temp_dir("headless_instance_dst");
+
+    // Stage 1: dist/native-client/ populated, map-cache/ exists but is empty (pre-Prompt 10).
+    let bin_name = if cfg!(windows) {
+        "horizon-client.exe"
+    } else {
+        "horizon-client"
+    };
+    let native_dir = pack_dir.join("dist").join("native-client");
+    let map_cache_dir = pack_dir.join("map-cache");
+    fs::create_dir_all(&native_dir).expect("create dist/native-client");
+    fs::create_dir_all(&map_cache_dir).expect("create empty map-cache");
+    fs::write(native_dir.join(bin_name), b"horizon-26.4.1-native-v1").expect("write client bin");
+    fs::write(native_dir.join("client.json"), br#"{"rev":"fbf1ec3"}"#).expect("write client.json");
+    fs::write(pack_dir.join("dukes-core.hmod"), b"dukes-core-v1").expect("write core hmod");
+
+    let manifest_v1 =
+        build_horizon_pack_manifest(&pack_dir, "dukes-horizon", "26.4.1-v1").expect("manifest v1");
+    assert_eq!(manifest_v1.files.len(), 3);
+    assert_eq!(manifest_v1.minecraft_version.as_deref(), Some("26.4.1"));
+    assert_eq!(manifest_v1.horizon_rev.as_deref(), Some("fbf1ec3"));
+
+    let summary_v1 =
+        sync_manifest_from_local_pack(&pack_dir, &instance_dir, &manifest_v1).expect("sync v1");
+    assert_eq!(summary_v1.downloaded_files, 3);
+    assert_eq!(summary_v1.skipped_files, 0);
+
+    let synced_bin = instance_dir
+        .join("dist")
+        .join("native-client")
+        .join(bin_name);
+    assert_eq!(
+        fs::read(&synced_bin).expect("read synced bin"),
+        b"horizon-26.4.1-native-v1"
+    );
+    assert_eq!(
+        locate_horizon_client(&instance_dir),
+        Some(synced_bin.clone()),
+        "synced dist/native-client binary must be discovered by launcher"
+    );
+
+    // Stage 2: Re-sync unchanged manifest -> 0 downloaded, 3 skipped.
+    let summary_noop =
+        sync_manifest_from_local_pack(&pack_dir, &instance_dir, &manifest_v1).expect("sync noop");
+    assert_eq!(summary_noop.downloaded_files, 0);
+    assert_eq!(summary_noop.skipped_files, 3);
+
+    // Stage 3: Update native-client binary AND populate map-cache/ with region tiles.
+    fs::write(native_dir.join(bin_name), b"horizon-26.4.1-native-v2-delta")
+        .expect("update client bin");
+    fs::create_dir_all(map_cache_dir.join("overworld")).expect("create map-cache/overworld");
+    fs::write(
+        map_cache_dir.join("overworld").join("r.0.0.tile"),
+        b"tile-data-0-0",
+    )
+    .expect("write tile");
+
+    let manifest_v2 =
+        build_horizon_pack_manifest(&pack_dir, "dukes-horizon", "26.4.1-v2").expect("manifest v2");
+    assert_eq!(manifest_v2.files.len(), 4);
+
+    let summary_v2 =
+        sync_manifest_from_local_pack(&pack_dir, &instance_dir, &manifest_v2).expect("sync v2");
+    assert_eq!(
+        summary_v2.downloaded_files, 2,
+        "only updated binary and new map-cache tile should download"
+    );
+    assert_eq!(summary_v2.skipped_files, 2);
+
+    let synced_tile = instance_dir
+        .join("map-cache")
+        .join("overworld")
+        .join("r.0.0.tile");
+    assert_eq!(
+        fs::read(&synced_tile).expect("read synced tile"),
+        b"tile-data-0-0"
+    );
+    assert_eq!(
+        compute_file_blake3(&synced_bin).expect("hash updated bin"),
+        blake3::hash(b"horizon-26.4.1-native-v2-delta")
+            .to_hex()
+            .to_string()
+    );
+    // Verify atomic backup was created during update of existing binary
+    assert!(
+        instance_dir
+            .join("dist")
+            .join("native-client")
+            .join(format!("{bin_name}.bak"))
+            .is_file(),
+        "atomic write should preserve .bak when replacing existing file"
+    );
+
+    let _ = fs::remove_dir_all(&pack_dir);
+    let _ = fs::remove_dir_all(&instance_dir);
+}
+
+#[test]
+fn test_deep_link_join_and_default_ticket_override() {
+    let data_dir = make_temp_dir("deeplink_and_default");
+    let default_key = SecretKey::generate();
+    let default_ticket = InviteTicket {
+        server_endpoint_id: default_key.public(),
+        server_name: "Dukes Horizon Default".to_owned(),
+        relay_url: None,
+    }
+    .encode()
+    .expect("encode default ticket");
+
+    fs::write(data_dir.join("default-ticket.txt"), &default_ticket).expect("write default ticket");
+
+    let mut settings = load_settings(&data_dir).expect("load default settings");
+    assert_eq!(
+        settings.effective_invite_ticket(&data_dir).as_deref(),
+        Some(default_ticket.as_str())
+    );
+
+    let join_key = SecretKey::generate();
+    let join_ticket = InviteTicket {
+        server_endpoint_id: join_key.public(),
+        server_name: "Dukes Horizon 26.4.1".to_owned(),
+        relay_url: None,
+    }
+    .encode()
+    .expect("encode join ticket");
+
+    let url = format!("dukelink://join/{join_ticket}");
+    let parsed = parse_dukelink_url(&url).expect("parse dukelink url");
+    assert_eq!(
+        parsed,
+        DeepLinkAction::JoinTicket {
+            ticket: join_ticket.clone(),
+            server_name: "Dukes Horizon 26.4.1".to_owned(),
+        }
+    );
+
+    apply_deep_link_ticket(&data_dir, &mut settings, &url).expect("apply deep link");
+    assert_eq!(
+        settings.effective_invite_ticket(&data_dir).as_deref(),
+        Some(join_ticket.as_str())
+    );
+
+    let reloaded = load_settings(&data_dir).expect("reload settings");
+    assert_eq!(
+        reloaded.invite_ticket.as_deref(),
+        Some(join_ticket.as_str())
+    );
+
+    assert!(parse_dukelink_url("https://example.com/join/abc").is_err());
+    assert!(parse_dukelink_url("dukelink://join/").is_err());
+    assert!(parse_dukelink_url("dukelink://other/foo").is_err());
+
+    // Confirm default settings struct still works cleanly without default-ticket.txt
+    let empty_dir = make_temp_dir("empty_settings");
+    let empty_settings = ClientSettings::default();
+    assert_eq!(empty_settings.invite_ticket, None);
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&empty_dir);
 }

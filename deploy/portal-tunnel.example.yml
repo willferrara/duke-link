@@ -1,0 +1,25 @@
+# Public Friend Access Template for Pi 5 duke-portal (Port 8098)
+# Copy and fill in your own tunnel credentials when ready to enable public friend access.
+# NEVER expose Pi 5 LAN or wlan0 ports directly; route public HTTPS traffic exclusively
+# through Cloudflare Tunnel or Tailscale Funnel to http://127.0.0.1:8098.
+
+# --- Option A: Cloudflare Tunnel (cloudflared) ---
+# Save as /etc/cloudflared/duke-portal.yml and run:
+#   cloudflared tunnel --config /etc/cloudflared/duke-portal.yml run
+tunnel: "<YOUR-CLOUDFLARE-TUNNEL-UUID>"
+credentials-file: "/etc/cloudflared/<YOUR-CLOUDFLARE-TUNNEL-UUID>.json"
+
+ingress:
+  - hostname: "portal.example.org"
+    service: "http://127.0.0.1:8098"
+    originRequest:
+      noTLSVerify: false
+  - service: "http_status:404"
+
+# --- Option B: Tailscale Funnel (alternative, no YAML needed) ---
+# Run on Pi 5 when ready to publish HTTPS externally via Tailscale Funnel:
+#   sudo tailscale funnel --bg --https=443 http://127.0.0.1:8098
+# Verify:
+#   tailscale funnel status
+# Disable:
+#   sudo tailscale funnel off

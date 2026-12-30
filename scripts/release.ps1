@@ -3,21 +3,148 @@ param(
     [Parameter(Mandatory = $false)]
     [string]$Tag = "dry-run",
 
+    [Parameter(Mandatory = $false)]
+    [string]$PortalTarget = "pi5",
+
+    [Parameter(Mandatory = $false)]
+    [string]$PortalUrl = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$SigningKeyPath = "",
+
     [switch]$DryRun
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-if (-not $DryRun -and [string]::IsNullOrWhiteSpace($Tag) -or (-not $DryRun -and $Tag -eq "dry-run")) {
+if (-not $DryRun -and ([string]::IsNullOrWhiteSpace($Tag) -or $Tag -eq "dry-run")) {
     Write-Error "A release -Tag is required when not using -DryRun."
     exit 1
+}
+
+if ([string]::IsNullOrWhiteSpace($PortalUrl)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:DUKE_PORTAL_URL)) {
+        $PortalUrl = $env:DUKE_PORTAL_URL.TrimEnd("/")
+    } else {
+        $PortalUrl = "https://portal.dukelink.org"
+    }
+} else {
+    $PortalUrl = $PortalUrl.TrimEnd("/")
+}
+
+if ([string]::IsNullOrWhiteSpace($SigningKeyPath)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PATH)) {
+        $SigningKeyPath = $env:TAURI_SIGNING_PRIVATE_KEY_PATH
+    } else {
+        $SigningKeyPath = Join-Path $env:USERPROFILE ".duke-link\updater.key"
+    }
+}
+
+function Invoke-SafeSsh {
+    param(
+        [Parameter(Mandatory = $true)][string]$Target,
+        [Parameter(Mandatory = $true)][string]$Script,
+        [int]$TimeoutMs = 30000
+    )
+    $b64 = [Convert]::ToBase64String([System.Text.UTF8Encoding]::new($false).GetBytes($Script))
+    $out = [System.IO.Path]::GetTempFileName()
+    $err = [System.IO.Path]::GetTempFileName()
+    try {
+        $p = Start-Process -FilePath "ssh.exe" `
+            -ArgumentList @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", $Target, "echo $b64 | base64 -d | bash") `
+            -RedirectStandardOutput $out `
+            -RedirectStandardError $err `
+            -NoNewWindow -PassThru
+        $null = $p.Handle
+        if (-not $p.WaitForExit($TimeoutMs)) {
+            $p.Kill()
+            throw "SSH command timed out after ${TimeoutMs}ms ($Target)"
+        }
+        $stdout = [System.IO.File]::ReadAllText($out)
+        $stderr = [System.IO.File]::ReadAllText($err)
+        if ($p.ExitCode -ne 0) {
+            throw "SSH command failed (exit $($p.ExitCode)): $stderr"
+        }
+        return $stdout
+    }
+    finally {
+        Remove-Item $out, $err -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-SafeScp {
+    param(
+        [Parameter(Mandatory = $true)][string]$LocalPath,
+        [Parameter(Mandatory = $true)][string]$RemoteSpec,
+        [int]$TimeoutMs = 120000
+    )
+    $out = [System.IO.Path]::GetTempFileName()
+    $err = [System.IO.Path]::GetTempFileName()
+    try {
+        $p = Start-Process -FilePath "scp.exe" `
+            -ArgumentList @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", $LocalPath, $RemoteSpec) `
+            -RedirectStandardOutput $out `
+            -RedirectStandardError $err `
+            -NoNewWindow -PassThru
+        $null = $p.Handle
+        if (-not $p.WaitForExit($TimeoutMs)) {
+            $p.Kill()
+            throw "SCP upload timed out after ${TimeoutMs}ms ($RemoteSpec)"
+        }
+        $stderr = [System.IO.File]::ReadAllText($err)
+        if ($p.ExitCode -ne 0) {
+            throw "SCP upload failed (exit $($p.ExitCode)): $stderr"
+        }
+    }
+    finally {
+        Remove-Item $out, $err -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
-    Write-Output "=== [1/4] Frontend typecheck & Vite build ==="
+    Write-Output "=== [1/5] Validate versions, Tauri updater & deep-link config ==="
+    $cargoTomlText = [System.IO.File]::ReadAllText((Join-Path $repoRoot "Cargo.toml"), [System.Text.UTF8Encoding]::new($false))
+    $cargoVerMatch = [regex]::Match($cargoTomlText, '(?m)^\s*version\s*=\s*"([^"]+)"')
+    if (-not $cargoVerMatch.Success) {
+        Write-Error "Could not parse workspace version from Cargo.toml"
+        exit 1
+    }
+    $cargoVersion = $cargoVerMatch.Groups[1].Value
+
+    $pkgJsonPath = Join-Path $repoRoot "crates\client-app\package.json"
+    $pkgJson = Get-Content -Path $pkgJsonPath -Raw | ConvertFrom-Json
+    $pkgVersion = [string]$pkgJson.version
+
+    $tauriConfPath = Join-Path $repoRoot "crates\client-app\src-tauri\tauri.conf.json"
+    $tauriConf = Get-Content -Path $tauriConfPath -Raw | ConvertFrom-Json
+    $tauriVersion = [string]$tauriConf.version
+
+    if ($cargoVersion -ne $pkgVersion -or $cargoVersion -ne $tauriVersion) {
+        Write-Error "Version mismatch: Cargo.toml=$cargoVersion, package.json=$pkgVersion, tauri.conf.json=$tauriVersion"
+        exit 1
+    }
+    if (-not $tauriConf.bundle.createUpdaterArtifacts) {
+        Write-Error "tauri.conf.json must enable bundle.createUpdaterArtifacts = true"
+        exit 1
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$tauriConf.plugins.updater.pubkey)) {
+        Write-Error "tauri.conf.json is missing plugins.updater.pubkey"
+        exit 1
+    }
+    $schemes = @($tauriConf.plugins.'deep-link'.desktop.schemes)
+    if ($schemes -notcontains "dukelink") {
+        Write-Error "tauri.conf.json must register deep-link scheme 'dukelink'"
+        exit 1
+    }
+    Write-Output "Version lockstep verified: v$cargoVersion (Cargo.toml == package.json == tauri.conf.json)"
+    Write-Output "Updater endpoint(s): $(($tauriConf.plugins.updater.endpoints) -join ', ')"
+    Write-Output "Deep-link schemes:   $($schemes -join ', ')"
+    Write-Output "Signing key present: $(Test-Path $SigningKeyPath) ($SigningKeyPath)"
+
+    Write-Output "=== [2/5] Frontend typecheck & Vite build ==="
     Push-Location (Join-Path $repoRoot "crates\client-app")
     try {
         & npx tsc --noEmit
@@ -35,14 +162,14 @@ try {
         Pop-Location
     }
 
-    Write-Output "=== [2/4] Workspace hygiene check ==="
+    Write-Output "=== [3/5] Workspace hygiene check ==="
     & .\scripts\verify-hygiene.ps1
     if ($LASTEXITCODE -ne 0) {
         Write-Error "verify-hygiene.ps1 failed (exit code $LASTEXITCODE)"
         exit $LASTEXITCODE
     }
 
-    Write-Output "=== [3/4] Strict privacy leak scan ==="
+    Write-Output "=== [4/5] Strict privacy leak scan ==="
     $bannedPatterns = @(
         "willi",
         "williamferrara",
@@ -110,12 +237,39 @@ try {
     }
     Write-Output "Privacy scan PASSED: 0 leaked personal strings across $scannedCount eligible files."
 
+    $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $releaseBin = Join-Path $repoRoot "target\release\duke-link-client.exe"
+    $debugBin = Join-Path $repoRoot "target\debug\duke-link-client.exe"
+    $candidateBin = if (Test-Path $releaseBin) { $releaseBin } elseif (Test-Path $debugBin) { $debugBin } else { $null }
+
     if ($DryRun) {
-        Write-Output "=== [4/4] DryRun mode complete for tag $Tag (no release build, commit, or push executed) ==="
+        Write-Output "=== [5/5] DryRun manifest & checksum preview (no remote mutation) ==="
+        if ($candidateBin) {
+            $sha = (Get-FileHash -Path $candidateBin -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Output "Artifact SHA-256 ($candidateBin): $sha"
+        } else {
+            $confHash = (Get-FileHash -Path $tauriConfPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Output "No compiled binary found yet; tauri.conf.json SHA-256: $confHash"
+        }
+
+        Write-Output "Planned Pi 5 duke-portal upload targets ($PortalTarget):"
+        Write-Output "  - /srv/duke-portal/releases/duke-link.exe"
+        Write-Output "  - /srv/duke-portal/releases/duke-link.exe.sha256"
+        Write-Output "  - /srv/duke-portal/releases/version.json"
+        Write-Output "Planned updater manifest URL: $PortalUrl/api/version"
+        Write-Output "Planned download URL:         $PortalUrl/download/duke-link.exe"
+        Write-Output "Planned pub_date:             $pubDate"
+        Write-Output "=== DryRun mode complete for tag $Tag (no release build, commit, push, or remote upload executed) ==="
         exit 0
     }
 
-    Write-Output "=== [4/4] Building and publishing release $Tag ==="
+    Write-Output "=== [5/5] Building, signing, and publishing release $Tag to Pi 5 duke-portal ==="
+    if (-not (Test-Path $SigningKeyPath)) {
+        Write-Error "Tauri updater signing key not found at $SigningKeyPath. Generate with 'npx tauri signer generate -w $SigningKeyPath'."
+        exit 1
+    }
+    $env:TAURI_SIGNING_PRIVATE_KEY = [System.IO.File]::ReadAllText($SigningKeyPath, [System.Text.UTF8Encoding]::new($false)).Trim()
+
     Get-Process -Name "duke-link-client" -ErrorAction SilentlyContinue | Stop-Process -Force
 
     Push-Location (Join-Path $repoRoot "crates\client-app")
@@ -130,55 +284,57 @@ try {
         Pop-Location
     }
 
-    $releaseAssets = @()
-    $clientExe = Join-Path $repoRoot "target\release\duke-link-client.exe"
-    if (Test-Path $clientExe) {
-        $releaseAssets += $clientExe
-    }
     $nsisDir = Join-Path $repoRoot "target\release\bundle\nsis"
-    if (Test-Path $nsisDir) {
-        Get-ChildItem -Path $nsisDir -Filter "*.exe" | ForEach-Object {
-            $releaseAssets += $_.FullName
-        }
-    }
-    if ($releaseAssets.Count -eq 0) {
-        Write-Error "No release artifacts found under target\release\"
+    $nsisExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $uploadExe = if ($nsisExe) { $nsisExe.FullName } else { $releaseBin }
+    if (-not (Test-Path $uploadExe)) {
+        Write-Error "No release executable found under target\release\"
         exit 1
     }
 
-    & git config user.email "willferrara@users.noreply.github.com"
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    & git add -A
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    $status = & git status --porcelain
-    if ($status) {
-        & git commit -m "chore(release): prepare $Tag"
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $sigPath = "$uploadExe.sig"
+    $signature = ""
+    if (Test-Path $sigPath) {
+        $signature = [System.IO.File]::ReadAllText($sigPath, [System.Text.UTF8Encoding]::new($false)).Trim()
     }
 
-    & git tag -f $Tag
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $sha256 = (Get-FileHash -Path $uploadExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("duke-release-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    try {
+        $shaFile = Join-Path $tmpDir "duke-link.exe.sha256"
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::WriteAllText($shaFile, "$sha256  duke-link.exe`n", $utf8NoBom)
 
-    & git push origin HEAD
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $manifestObj = [ordered]@{
+            version   = $cargoVersion
+            notes     = "Duke Link $Tag (Horizon MC 26.4.1)"
+            pub_date  = $pubDate
+            platforms = [ordered]@{
+                "windows-x86_64" = [ordered]@{
+                    signature = $signature
+                    url       = "$PortalUrl/download/duke-link.exe"
+                }
+            }
+        }
+        $versionJsonPath = Join-Path $tmpDir "version.json"
+        [System.IO.File]::WriteAllText($versionJsonPath, ($manifestObj | ConvertTo-Json -Depth 6), $utf8NoBom)
 
-    & git push origin $Tag --force
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    $prevPref = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    & gh release view $Tag *> $null
-    $releaseExists = ($LASTEXITCODE -eq 0)
-    $ErrorActionPreference = $prevPref
-
-    if ($releaseExists) {
-        & gh release upload $Tag @releaseAssets --clobber
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    } else {
-        & gh release create $Tag @releaseAssets --title "Duke Link $Tag" --generate-notes
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Invoke-SafeSsh -Target $PortalTarget -Script "mkdir -p /srv/duke-portal/releases" | Out-Null
+        Invoke-SafeScp -LocalPath $uploadExe -RemoteSpec "${PortalTarget}:/srv/duke-portal/releases/duke-link.exe.tmp"
+        Invoke-SafeScp -LocalPath $shaFile -RemoteSpec "${PortalTarget}:/srv/duke-portal/releases/duke-link.exe.sha256.tmp"
+        Invoke-SafeScp -LocalPath $versionJsonPath -RemoteSpec "${PortalTarget}:/srv/duke-portal/releases/version.json.tmp"
+        $promoteScript = @'
+set -euo pipefail
+mv -f /srv/duke-portal/releases/duke-link.exe.tmp /srv/duke-portal/releases/duke-link.exe
+mv -f /srv/duke-portal/releases/duke-link.exe.sha256.tmp /srv/duke-portal/releases/duke-link.exe.sha256
+mv -f /srv/duke-portal/releases/version.json.tmp /srv/duke-portal/releases/version.json
+'@
+        Invoke-SafeSsh -Target $PortalTarget -Script $promoteScript | Out-Null
+        Write-Output "Published duke-link.exe ($sha256) and version.json to $PortalTarget"
+    }
+    finally {
+        Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     Write-Output "=== Release $Tag published successfully ==="

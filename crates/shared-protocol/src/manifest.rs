@@ -7,13 +7,13 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Pinned Horizon MC release tag for Dukes Horizon.
-pub const DEFAULT_HORIZON_RELEASE_TAG: &str = "nightly-2026-11-21";
+pub const DEFAULT_HORIZON_RELEASE_TAG: &str = "nightly-2026-12-29-fbf1ec3";
 
 /// Pinned Horizon MC commit short revision for Dukes Horizon.
-pub const DEFAULT_HORIZON_REV: &str = "f037744";
+pub const DEFAULT_HORIZON_REV: &str = "fbf1ec3";
 
 /// Pinned Minecraft version for Horizon MC.
-pub const DEFAULT_MINECRAFT_VERSION: &str = "26.3";
+pub const DEFAULT_MINECRAFT_VERSION: &str = "26.4.1";
 
 /// Governs how a pack file is reconciled against a player's local instance directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,11 +189,13 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Returns `true` if `rel_path` is a recognized Horizon MC 26.3 pack artifact
-/// (`.hpack`, `.hmod`, or `horizon-mods.txt`).
+/// Returns `true` if `rel_path` is a recognized Horizon MC 26.4.1 pack artifact
+/// (`.hpack`, `.hmod`, `horizon-mods.txt`, or any file under `dist/native-client/` or `map-cache/`).
 pub fn is_horizon_pack_artifact(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
-    lower.ends_with(".hpack")
+    lower.starts_with("dist/native-client/")
+        || lower.starts_with("map-cache/")
+        || lower.ends_with(".hpack")
         || lower.ends_with(".hmod")
         || lower == "horizon-mods.txt"
         || lower.ends_with("/horizon-mods.txt")
@@ -262,9 +264,25 @@ fn collect_horizon_files(
         })?;
 
         if file_type.is_dir() {
+            let rel_dir = path
+                .strip_prefix(root)
+                .ok()
+                .map(|p| {
+                    p.components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_default();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str == "horizon-mods" || name_str == "extra-mods" || name_str == "mods" {
+            let should_descend = matches!(
+                name_str.as_ref(),
+                "horizon-mods" | "extra-mods" | "mods" | "dist" | "map-cache"
+            ) || rel_dir == "dist/native-client"
+                || rel_dir.starts_with("dist/native-client/")
+                || rel_dir.starts_with("map-cache/");
+            if should_descend {
                 collect_horizon_files(root, &path, out)?;
             }
             continue;

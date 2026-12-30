@@ -123,12 +123,17 @@ pub fn resolve_safe_instance_path(
     Ok(candidate)
 }
 
-/// Maps a validated manifest relative path to its destination path inside a Horizon MC 26.3
-/// game directory (`horizon-mods/*.hmod`, `horizon-mods.txt`, `dukes-horizon.hpack`).
-/// Non-Horizon paths (such as `mods/...` or `config/...`) are preserved verbatim.
+/// Maps a validated manifest relative path to its destination path inside a Horizon MC 26.4.1
+/// game directory (`horizon-mods/*.hmod`, `horizon-mods.txt`, `dukes-horizon.hpack`,
+/// `dist/native-client/...`, and `map-cache/...`).
+/// Paths under `dist/native-client/`, `map-cache/`, `mods/`, or `config/` are preserved verbatim.
 pub fn map_horizon_target_rel_path(relative_path: &str) -> Result<String, SyncError> {
     validate_relative_path(relative_path)?;
     let lower = relative_path.to_ascii_lowercase();
+
+    if lower.starts_with("dist/native-client/") || lower.starts_with("map-cache/") {
+        return Ok(relative_path.to_owned());
+    }
 
     if lower.ends_with(".hmod") {
         let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
@@ -177,6 +182,111 @@ pub fn plan_manifest_delta(
         });
     }
     Ok(plan)
+}
+
+/// Pure, headless-testable BLAKE3 delta-sync runner that reconciles `manifest` into
+/// `instance_dir` using `fetch_file` to retrieve missing/changed file bytes.
+///
+/// Writes every updated file atomically via `.tmp -> sync_all -> rename` (`apply_overlay_file`)
+/// and persists `.duke-link-baseline.json` atomically on completion.
+pub fn sync_manifest_with_fetcher<Fetch, Progress>(
+    instance_dir: &Path,
+    manifest: &PackManifest,
+    mut fetch_file: Fetch,
+    mut on_progress: Progress,
+) -> Result<SyncSummary, SyncError>
+where
+    Fetch: FnMut(&FileEntry) -> Result<Vec<u8>, SyncError>,
+    Progress: FnMut(SyncProgressEvent),
+{
+    let baseline_path = instance_dir.join(".duke-link-baseline.json");
+    let mut baseline = BaselineStore::load(&baseline_path)?;
+    let plan = plan_manifest_delta(instance_dir, manifest, &baseline)?;
+
+    let to_download: Vec<&PlannedFile> = plan
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.action,
+                SyncAction::DownloadNew | SyncAction::UpdateChanged
+            )
+        })
+        .collect();
+    let files_total = to_download.len();
+    let bytes_total: u64 = to_download.iter().map(|p| p.entry.size).sum();
+
+    let skipped_files = plan.iter().filter(|p| p.action == SyncAction::Skip).count();
+    let preserved_user_files = plan
+        .iter()
+        .filter(|p| p.action == SyncAction::PreserveUserModified)
+        .count();
+
+    let started = Instant::now();
+    let mut files_done = 0usize;
+    let mut bytes_done = 0u64;
+
+    for item in to_download {
+        let mapped_rel = map_horizon_target_rel_path(&item.entry.path)?;
+        let target_path = resolve_safe_instance_path(instance_dir, &mapped_rel)?;
+        let payload = fetch_file(&item.entry)?;
+        bytes_done = bytes_done.saturating_add(payload.len() as u64);
+
+        apply_overlay_file(&target_path, &item.entry, &payload, &mut baseline)?;
+        files_done += 1;
+
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let mbps = (bytes_done as f64 / (1024.0 * 1024.0)) / elapsed;
+        on_progress(SyncProgressEvent {
+            stage: "downloading".to_owned(),
+            current_file: item.entry.path.clone(),
+            files_done,
+            files_total,
+            bytes_done,
+            bytes_total,
+            mbps,
+        });
+    }
+
+    baseline.save_atomic(&baseline_path)?;
+
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    on_progress(SyncProgressEvent {
+        stage: "complete".to_owned(),
+        current_file: String::new(),
+        files_done,
+        files_total,
+        bytes_done,
+        bytes_total,
+        mbps: (bytes_done as f64 / (1024.0 * 1024.0)) / elapsed,
+    });
+
+    Ok(SyncSummary {
+        pack_name: manifest.pack_name.clone(),
+        pack_version: manifest.pack_version.clone(),
+        horizon_rev: manifest.horizon_rev.clone(),
+        downloaded_files: files_done,
+        skipped_files,
+        preserved_user_files,
+        bytes_downloaded: bytes_done,
+    })
+}
+
+/// Synchronizes a [`PackManifest`] from a local pack directory into `instance_dir` using
+/// full BLAKE3 verification and atomic writes. Useful for headless end-to-end verification.
+pub fn sync_manifest_from_local_pack(
+    pack_dir: &Path,
+    instance_dir: &Path,
+    manifest: &PackManifest,
+) -> Result<SyncSummary, SyncError> {
+    sync_manifest_with_fetcher(
+        instance_dir,
+        manifest,
+        |entry| {
+            let src = resolve_safe_instance_path(pack_dir, &entry.path)?;
+            fs::read(&src).map_err(|source| SyncError::Io { path: src, source })
+        },
+        |_| {},
+    )
 }
 
 /// Fetches the authoritative [`PackManifest`] over `duke-link/sync/1` and synchronizes

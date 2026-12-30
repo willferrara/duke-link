@@ -134,17 +134,80 @@ pub fn resolve_data_dir() -> PathBuf {
     PathBuf::from("data")
 }
 
+/// Optional compile-time baked default Omen relay invite ticket (`duke1:...`).
+/// Can be set at release build time via `DUKE_DEFAULT_INVITE_TICKET` or overridden at runtime
+/// by `default-ticket.txt`, `settings.json`, or a `dukelink://join/<ticket>` deep link.
+pub const BAKED_DEFAULT_RELAY_TICKET: Option<&str> = option_env!("DUKE_DEFAULT_INVITE_TICKET");
+
+/// Resolves the default Omen relay invite ticket from (in order):
+/// 1. `<data_dir>/default-ticket.txt`
+/// 2. `<exe_dir>/default-ticket.txt`
+/// 3. Compile-time `DUKE_DEFAULT_INVITE_TICKET`
+pub fn default_relay_ticket(data_dir: &Path) -> Option<String> {
+    let data_ticket = data_dir.join("default-ticket.txt");
+    if let Ok(raw) = fs::read_to_string(&data_ticket) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let exe_ticket = exe_dir.join("default-ticket.txt");
+            if let Ok(raw) = fs::read_to_string(&exe_ticket) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
+    BAKED_DEFAULT_RELAY_TICKET
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+impl ClientSettings {
+    /// Returns the active invite ticket: explicit user/deep-link override first,
+    /// falling back to the baked/configured default Omen relay ticket.
+    pub fn effective_invite_ticket(&self, data_dir: &Path) -> Option<String> {
+        self.invite_ticket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| default_relay_ticket(data_dir))
+    }
+}
+
 /// Loads `settings.json` from `data_dir`, returning defaults if absent.
 pub fn load_settings(data_dir: &Path) -> Result<ClientSettings, SettingsError> {
     let path = data_dir.join("settings.json");
     if !path.exists() {
-        return Ok(ClientSettings::default());
+        return Ok(ClientSettings {
+            invite_ticket: default_relay_ticket(data_dir),
+            ..Default::default()
+        });
     }
     let bytes = fs::read(&path).map_err(|source| SettingsError::Io {
         path: path.clone(),
         source,
     })?;
-    serde_json::from_slice(&bytes).map_err(|source| SettingsError::Json { path, source })
+    let mut settings: ClientSettings =
+        serde_json::from_slice(&bytes).map_err(|source| SettingsError::Json { path, source })?;
+    if settings
+        .invite_ticket
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        settings.invite_ticket = default_relay_ticket(data_dir);
+    }
+    Ok(settings)
 }
 
 /// Atomically persists `settings.json` inside `data_dir`.

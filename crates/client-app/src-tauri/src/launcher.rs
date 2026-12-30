@@ -216,6 +216,15 @@ pub fn locate_horizon_client(install_root: &Path) -> Option<PathBuf> {
 
     let candidates = [
         install_root
+            .join("dist")
+            .join("native-client")
+            .join(bin_name),
+        install_root
+            .join("game")
+            .join("dist")
+            .join("native-client")
+            .join(bin_name),
+        install_root
             .join("client")
             .join("horizon-windows-x64")
             .join(bin_name),
