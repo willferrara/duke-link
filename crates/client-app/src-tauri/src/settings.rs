@@ -19,6 +19,8 @@ pub struct ClientSettings {
     pub instance_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_server_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_url: Option<String>,
 }
 
 /// Portable player profile persisted in `./data/profile.toml` (zero Microsoft login).
@@ -58,6 +60,7 @@ impl Default for ClientSettings {
             local_mc_port: default_mc_port(),
             instance_dir: None,
             direct_server_addr: None,
+            status_url: None,
         }
     }
 }

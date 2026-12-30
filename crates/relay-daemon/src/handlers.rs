@@ -10,9 +10,9 @@ use shared_protocol::manifest::{
     ManifestError, DEFAULT_HORIZON_REV,
 };
 use shared_protocol::wire::{
-    read_json_frame, write_chunk_frame, write_json_frame, ServerStatusSnapshot, StatusRequest,
-    StatusResponse, SyncRequest, SyncResponse, FILE_CHUNK_SIZE, MAX_CONTROL_FRAME_BYTES,
-    MAX_CRASH_LOG_BYTES,
+    extract_player_names_from_json, read_json_frame, write_chunk_frame, write_json_frame,
+    ServerStatusSnapshot, StatusRequest, StatusResponse, SyncRequest, SyncResponse,
+    FILE_CHUNK_SIZE, MAX_CONTROL_FRAME_BYTES, MAX_CRASH_LOG_BYTES,
 };
 use thiserror::Error;
 use tokio::fs::File as TokioFile;
@@ -151,8 +151,17 @@ async fn handle_sync_stream(
     let req: SyncRequest = read_json_frame(recv, MAX_CONTROL_FRAME_BYTES).await?;
     match req {
         SyncRequest::GetManifest => {
-            let manifest_res = read_manifest(&cfg.manifest_path)
-                .or_else(|_| build_horizon_pack_manifest(&cfg.pack_dir, "dukes-horizon", "0.1.0"));
+            let manifest_res = match read_manifest(&cfg.manifest_path) {
+                Ok(manifest) => Ok(manifest),
+                Err(err) => {
+                    warn!(
+                        manifest_path = %cfg.manifest_path.display(),
+                        error = %err,
+                        "failed to read pack manifest; falling back to live directory scan"
+                    );
+                    build_horizon_pack_manifest(&cfg.pack_dir, "dukes-horizon", "0.1.0")
+                }
+            };
             match manifest_res {
                 Ok(manifest) => {
                     write_json_frame(send, &SyncResponse::Manifest { manifest }).await?;
@@ -246,7 +255,7 @@ async fn handle_status_stream(
     let req: StatusRequest = read_json_frame(recv, MAX_CONTROL_FRAME_BYTES).await?;
     match req {
         StatusRequest::QueryServerStatus => {
-            let snapshot = query_horizon_status(&cfg.status_addr).await;
+            let snapshot = query_horizon_status(&cfg.status_addr, &cfg.mc_addr).await;
             write_json_frame(send, &StatusResponse::ServerStatus(snapshot)).await?;
         }
         StatusRequest::UploadCrashLog {
@@ -297,12 +306,13 @@ async fn handle_status_stream(
     Ok(())
 }
 
-/// Queries local Horizon REST `/api/v1/status` over HTTP/1.1 with a graceful offline fallback.
-async fn query_horizon_status(status_addr: &str) -> ServerStatusSnapshot {
+/// Queries local Horizon REST status API and falls back to direct Minecraft SLP on `mc_addr`.
+async fn query_horizon_status(status_addr: &str, mc_addr: &str) -> ServerStatusSnapshot {
     let offline = ServerStatusSnapshot {
         online: false,
         players_online: 0,
         max_players: 0,
+        player_names: Vec::new(),
         motd: "Horizon server offline".to_owned(),
         version: "unknown".to_owned(),
         tps: None,
@@ -310,73 +320,214 @@ async fn query_horizon_status(status_addr: &str) -> ServerStatusSnapshot {
         raw_json: None,
     };
 
+    if let Some(http_snap) = query_http_status_api(status_addr).await {
+        if http_snap.online {
+            return http_snap;
+        }
+    }
+
+    if let Some(slp_snap) = query_mc_slp(mc_addr).await {
+        return slp_snap;
+    }
+
+    offline
+}
+
+async fn query_http_status_api(status_addr: &str) -> Option<ServerStatusSnapshot> {
+    for path in ["/api/v1/local-status", "/api/v1/status"] {
+        let fetch = async {
+            let mut stream = TcpStream::connect(status_addr).await.ok()?;
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {status_addr}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.ok()?;
+
+            let mut resp = Vec::new();
+            let mut limited = stream.take(256 * 1024);
+            limited.read_to_end(&mut resp).await.ok()?;
+
+            let header_end = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
+            let status_line = std::str::from_utf8(&resp[..header_end])
+                .ok()?
+                .lines()
+                .next()?;
+            let status_code = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())?;
+            if !(200..300).contains(&status_code) {
+                return None;
+            }
+
+            let body = &resp[header_end + 4..];
+            let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+            let online = json
+                .get("online")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+
+            let players_online = json
+                .get("players_online")
+                .or_else(|| json.pointer("/players/online"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let max_players = json
+                .get("max_players")
+                .or_else(|| json.pointer("/players/max"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(20);
+            let player_names = extract_player_names_from_json(&json);
+            let motd = json
+                .get("motd")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Dukes Horizon")
+                .to_owned();
+            let version = json
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("26.4.1")
+                .to_owned();
+            let tps = json
+                .get("tps")
+                .or_else(|| json.pointer("/performance/tps"))
+                .and_then(serde_json::Value::as_f64);
+            let horizon_rev = json
+                .get("horizon_rev")
+                .or_else(|| json.get("rev"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| Some(DEFAULT_HORIZON_REV.to_owned()));
+
+            Some(ServerStatusSnapshot {
+                online,
+                players_online,
+                max_players,
+                player_names,
+                motd,
+                version,
+                tps,
+                horizon_rev,
+                raw_json: Some(json),
+            })
+        };
+
+        if let Ok(Some(snap)) = tokio::time::timeout(Duration::from_secs(2), fetch).await {
+            return Some(snap);
+        }
+    }
+    None
+}
+
+fn encode_varint(mut val: u32, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+async fn read_varint<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Option<u32> {
+    let mut num = 0u32;
+    for shift in (0..35).step_by(7) {
+        let mut b = [0u8; 1];
+        reader.read_exact(&mut b).await.ok()?;
+        num |= u32::from(b[0] & 0x7F) << shift;
+        if (b[0] & 0x80) == 0 {
+            return Some(num);
+        }
+    }
+    None
+}
+
+/// Performs a standard Minecraft Server List Ping (SLP) handshake against `mc_addr`.
+async fn query_mc_slp(mc_addr: &str) -> Option<ServerStatusSnapshot> {
     let fetch = async {
-        let mut stream = TcpStream::connect(status_addr).await.ok()?;
-        let req = format!(
-            "GET /api/v1/status HTTP/1.1\r\nHost: {status_addr}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await.ok()?;
+        let (host, port) = match mc_addr.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(25565)),
+            None => (mc_addr, 25565),
+        };
+        let mut stream = TcpStream::connect((host, port)).await.ok()?;
 
-        let mut resp = Vec::new();
-        let mut limited = stream.take(256 * 1024);
-        limited.read_to_end(&mut resp).await.ok()?;
+        let mut hs = Vec::with_capacity(32 + host.len());
+        encode_varint(0, &mut hs); // Handshake packet ID
+        encode_varint(779, &mut hs); // Protocol 26.4.1
+        encode_varint(u32::try_from(host.len()).ok()?, &mut hs);
+        hs.extend_from_slice(host.as_bytes());
+        hs.extend_from_slice(&port.to_be_bytes());
+        encode_varint(1, &mut hs); // Next state = status
 
-        let body_start = resp
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|idx| idx + 4)?;
-        let body = &resp[body_start..];
-        let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let mut wire = Vec::with_capacity(hs.len() + 8);
+        encode_varint(u32::try_from(hs.len()).ok()?, &mut wire);
+        wire.extend_from_slice(&hs);
+        wire.push(1); // Status request length
+        wire.push(0); // Status request packet ID
 
+        stream.write_all(&wire).await.ok()?;
+        stream.flush().await.ok()?;
+
+        let _pkt_len = read_varint(&mut stream).await?;
+        let pkt_id = read_varint(&mut stream).await?;
+        if pkt_id != 0 {
+            return None;
+        }
+        let str_len = read_varint(&mut stream).await? as usize;
+        if str_len == 0 || str_len > 256 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; str_len];
+        stream.read_exact(&mut buf).await.ok()?;
+
+        let json: serde_json::Value = serde_json::from_slice(&buf).ok()?;
         let players_online = json
-            .get("players_online")
-            .or_else(|| json.pointer("/players/online"))
+            .pointer("/players/online")
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
         let max_players = json
-            .get("max_players")
-            .or_else(|| json.pointer("/players/max"))
+            .pointer("/players/max")
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        let motd = json
-            .get("motd")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("Horizon MC Server")
-            .to_owned();
+            .unwrap_or(20);
+        let player_names = extract_player_names_from_json(&json);
         let version = json
-            .get("version")
+            .pointer("/version/name")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("horizon 26.3")
+            .unwrap_or("26.4.1")
             .to_owned();
-        let tps = json
-            .get("tps")
-            .or_else(|| json.pointer("/performance/tps"))
-            .and_then(serde_json::Value::as_f64);
-        let horizon_rev = json
-            .get("horizon_rev")
-            .or_else(|| json.get("rev"))
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned)
-            .or_else(|| Some(DEFAULT_HORIZON_REV.to_owned()));
+        let motd = json
+            .get("description")
+            .and_then(|d| {
+                d.as_str()
+                    .or_else(|| d.get("text").and_then(serde_json::Value::as_str))
+            })
+            .unwrap_or("Dukes Horizon")
+            .to_owned();
 
         Some(ServerStatusSnapshot {
             online: true,
             players_online,
             max_players,
+            player_names,
             motd,
             version,
-            tps,
-            horizon_rev,
+            tps: None,
+            horizon_rev: Some(DEFAULT_HORIZON_REV.to_owned()),
             raw_json: Some(json),
         })
     };
 
-    match tokio::time::timeout(Duration::from_secs(2), fetch).await {
-        Ok(Some(snapshot)) => snapshot,
-        _ => offline,
-    }
+    tokio::time::timeout(Duration::from_secs(2), fetch)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn sanitize_component(raw: &str, max_len: usize) -> String {

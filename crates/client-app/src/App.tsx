@@ -15,7 +15,8 @@ import {
 } from "./tauri";
 
 const DEFAULT_REV = "fbf1ec3";
-const POLL_INTERVAL_MS = 15_000;
+const POLL_INTERVAL_MS = 10_000;
+const MAX_VISIBLE_PLAYERS = 5;
 const USERNAME_PATTERN = /^[A-Za-z0-9_]{3,16}$/;
 const RESOURCES_NOT_PREPARED_TOKEN = "RESOURCES_NOT_PREPARED";
 const HORIZON_LAUNCHER_URL = "https://playhorizon.dev";
@@ -155,8 +156,14 @@ export function App() {
       }
     }
 
+    const onWindowFocus = () => {
+      void refreshStatus();
+    };
+    window.addEventListener("focus", onWindowFocus);
+
     void init();
     return () => {
+      window.removeEventListener("focus", onWindowFocus);
       if (unlistenSync) {
         unlistenSync();
       }
@@ -169,7 +176,19 @@ export function App() {
     };
   }, [refreshStatus, showToast]);
 
-  const isOnline = Boolean(status?.connected && status?.server_online);
+  const isOnline = Boolean(status?.server_online);
+  const onlinePlayers = useMemo(
+    () =>
+      (status?.player_names ?? [])
+        .map((n) => n.trim())
+        .filter((n) => n.length > 0),
+    [status?.player_names]
+  );
+  const visiblePlayers = onlinePlayers.slice(0, MAX_VISIBLE_PLAYERS);
+  const overflowPlayers = Math.max(
+    0,
+    onlinePlayers.length - MAX_VISIBLE_PLAYERS
+  );
   const horizonRev =
     status?.horizon_rev ?? bootstrap?.horizon_rev ?? DEFAULT_REV;
   const tpsText =
@@ -351,8 +370,8 @@ export function App() {
     bootstrap?.detected_horizon_installs ?? [];
 
   const statusText = isOnline
-    ? `Online · ${status?.players_online ?? 0} / ${status?.max_players ?? 20} Players`
-    : "Server Offline";
+    ? `ONLINE • ${status?.players_online ?? 0}/${status?.max_players ?? 20}`
+    : "OFFLINE";
 
   return (
     <div className="launcher-root">
@@ -366,6 +385,15 @@ export function App() {
         />
         <div className="hero-gradient" />
 
+        <div
+          className={`status-pill top-left ${isOnline ? "online" : "offline"}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span className={`status-dot ${isOnline ? "online" : "offline"}`} />
+          <span>{statusText}</span>
+        </div>
+
         <button
           type="button"
           className="gear-btn"
@@ -378,10 +406,29 @@ export function App() {
 
         <div className="hero-overlay-content">
           <h1 className="hero-title">Dukes Horizon</h1>
-          <div className={`status-pill ${isOnline ? "online" : "offline"}`}>
-            <span className={`status-dot ${isOnline ? "online" : "offline"}`} />
-            <span>{statusText}</span>
-          </div>
+          {isOnline && (
+            <div className="roster-strip" aria-label="Online players">
+              {visiblePlayers.length > 0 ? (
+                <>
+                  {visiblePlayers.map((name) => (
+                    <span key={name} className="player-chip">
+                      <span className="player-chip-dot" />
+                      <span>{name}</span>
+                    </span>
+                  ))}
+                  {overflowPlayers > 0 && (
+                    <span className="player-chip overflow">
+                      +{overflowPlayers} more
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="roster-empty">
+                  Server Online • Ready for first player
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </header>
 

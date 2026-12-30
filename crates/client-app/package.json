@@ -1,6 +1,6 @@
 {
   "name": "duke-link-client",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "private": true,
   "type": "module",
   "description": "One-click P2P friend-joiner for Horizon MC",

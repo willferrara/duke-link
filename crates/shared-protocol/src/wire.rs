@@ -76,6 +76,8 @@ pub struct ServerStatusSnapshot {
     pub online: bool,
     pub players_online: u32,
     pub max_players: u32,
+    #[serde(default)]
+    pub player_names: Vec<String>,
     pub motd: String,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,6 +86,59 @@ pub struct ServerStatusSnapshot {
     pub horizon_rev: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_json: Option<serde_json::Value>,
+}
+
+impl ServerStatusSnapshot {
+    /// Returns the online player names, falling back to `raw_json` (`player_names` or
+    /// `players.sample[].name`) when talking to an older relay daemon.
+    pub fn resolved_player_names(&self) -> Vec<String> {
+        if !self.player_names.is_empty() {
+            return self.player_names.clone();
+        }
+        if let Some(ref raw) = self.raw_json {
+            return extract_player_names_from_json(raw);
+        }
+        Vec::new()
+    }
+}
+
+/// Extracts online player names from either flat `player_names` or Minecraft SLP `players.sample`.
+pub fn extract_player_names_from_json(json: &serde_json::Value) -> Vec<String> {
+    if let Some(arr) = json
+        .get("player_names")
+        .and_then(serde_json::Value::as_array)
+    {
+        let names: Vec<String> = arr
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !names.is_empty() {
+            return names;
+        }
+    }
+
+    if let Some(sample) = json
+        .pointer("/players/sample")
+        .and_then(serde_json::Value::as_array)
+    {
+        return sample
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| entry.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+
+    Vec::new()
 }
 
 /// Response messages returned by the relay daemon over [`ALPN_STATUS`].

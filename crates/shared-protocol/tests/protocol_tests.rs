@@ -399,3 +399,32 @@ fn test_horizon_pack_manifest_builder_and_sha256_verification() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_manifest_deserializes_legacy_field_aliases() {
+    let dir = unique_test_dir("manifest_aliases");
+    let manifest_path = dir.join("manifest.json");
+    let raw = r#"{
+  "schema_version": 2,
+  "pack_version": "2.0.5",
+  "files": [
+    {
+      "relative_path": "dist/native-client/native-mods.json",
+      "role": "enforced_server_state",
+      "size_bytes": 975,
+      "sha256": "10e4c01d8d3ccdcd0500cd7bb361c0c862b62a21ac4c83b69ef569aa6479b644",
+      "blake3": "14c5be6a3bc05cab6c0d87c547c8872dcb15bf582958abd81eb86edb8bf9a9bb"
+    }
+  ]
+}"#;
+    fs::write(&manifest_path, raw).expect("write alias manifest");
+    let parsed = read_manifest(&manifest_path).expect("alias manifest must deserialize");
+    assert_eq!(parsed.pack_name, "Dukes Horizon");
+    assert_eq!(parsed.pack_version, "2.0.5");
+    assert_eq!(parsed.files.len(), 1);
+    assert_eq!(parsed.files[0].path, "dist/native-client/native-mods.json");
+    assert_eq!(parsed.files[0].size, 975);
+    assert_eq!(parsed.files[0].role, FileRole::EnforcedServerState);
+
+    let _ = fs::remove_dir_all(&dir);
+}

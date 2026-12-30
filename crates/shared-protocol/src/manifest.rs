@@ -25,10 +25,15 @@ pub enum FileRole {
     InitialDefault,
 }
 
+fn default_pack_name() -> String {
+    "Dukes Horizon".to_owned()
+}
+
 /// Metadata for a single file tracked in a [`PackManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     /// Normalized relative path within the pack root (e.g. `"horizon-mods/dukes-core.hmod"`).
+    #[serde(alias = "relative_path")]
     pub path: String,
     /// Lowercase hex-encoded BLAKE3 digest of the file bytes.
     pub blake3: String,
@@ -36,6 +41,7 @@ pub struct FileEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     /// Exact file size in bytes.
+    #[serde(alias = "size_bytes")]
     pub size: u64,
     /// Reconciliation policy for this file.
     pub role: FileRole,
@@ -45,6 +51,7 @@ pub struct FileEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackManifest {
     pub schema_version: u32,
+    #[serde(default = "default_pack_name")]
     pub pack_name: String,
     pub pack_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

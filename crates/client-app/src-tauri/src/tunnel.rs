@@ -39,6 +39,8 @@ pub struct TunnelStatusSnapshot {
     pub server_online: bool,
     pub players_online: u32,
     pub max_players: u32,
+    #[serde(default)]
+    pub player_names: Vec<String>,
     pub motd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tps: Option<f64>,
@@ -135,6 +137,9 @@ pub async fn start_tunnel_to_addr(
         .bind()
         .await
         .map_err(|err| TunnelError::EndpointBind(err.to_string()))?;
+
+    // Wait briefly for relay/home-path discovery so the first status poll connects immediately.
+    let _ = tokio::time::timeout(Duration::from_secs(4), endpoint.online()).await;
 
     let listener = TcpListener::bind(local_bind)
         .await

@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use duke_link_client::deeplink::{apply_deep_link_ticket, DeepLinkAction, DeepLinkJoinEvent};
 use duke_link_client::launcher::{
@@ -15,6 +16,9 @@ use duke_link_client::launcher::{
 use duke_link_client::settings::{
     load_or_create_client_key, load_profile, load_settings, resolve_data_dir, save_profile_atomic,
     save_settings_atomic, ClientSettings, PlayerProfile,
+};
+use duke_link_client::status::{
+    fetch_http_status, offline_status_snapshot, query_direct_mc_slp, snapshot_from_live_payload,
 };
 use duke_link_client::sync::{sync_pack_over_quic, SyncProgressEvent, SyncSummary};
 use duke_link_client::tunnel::{
@@ -355,71 +359,153 @@ fn apply_deep_link_url(
 #[tauri::command]
 async fn poll_server_status(state: State<'_, AppState>) -> Result<TunnelStatusSnapshot, String> {
     let settings = snapshot_settings(&state)?;
+    let profile = snapshot_profile(&state)?;
     let client_id = state.secret_key.public().to_string();
+    let default_local_bind = format!("127.0.0.1:{}", settings.local_mc_port);
 
     let effective_ticket = settings.effective_invite_ticket(&state.data_dir);
-    let Some(raw_ticket) = effective_ticket.as_deref() else {
-        return Ok(TunnelStatusSnapshot {
-            connected: false,
-            local_bind_addr: format!("127.0.0.1:{}", settings.local_mc_port),
-            server_name: "Not configured".to_owned(),
-            server_endpoint_id: String::new(),
-            client_endpoint_id: client_id,
-            path_kind: ConnectionPathKind::Unknown,
-            rtt_ms: None,
-            server_online: false,
-            players_online: 0,
-            max_players: 0,
-            motd: "Paste an invite ticket to connect".to_owned(),
-            tps: None,
-            horizon_rev: Some(DEFAULT_HORIZON_REV.to_owned()),
-            last_error: None,
-        });
-    };
+    let mut last_error: Option<String> = None;
+    let mut server_name = "Dukes Horizon".to_owned();
+    let mut server_endpoint_id = String::new();
+    let mut local_bind_addr = default_local_bind.clone();
 
-    let ticket = InviteTicket::decode(raw_ticket).map_err(|e| e.to_string())?;
-    let (ep, server_addr, local_bind_addr) =
-        ensure_tunnel_started(&state, &ticket, settings.local_mc_port).await?;
-
-    match poll_status(&ep, &server_addr).await {
-        Ok((snap, path_kind, rtt_ms)) => Ok(TunnelStatusSnapshot {
-            connected: true,
-            local_bind_addr,
-            server_name: ticket.server_name,
-            server_endpoint_id: ticket.server_endpoint_id.to_string(),
-            client_endpoint_id: client_id,
-            path_kind,
-            rtt_ms,
-            server_online: snap.online,
-            players_online: snap.players_online,
-            max_players: snap.max_players,
-            motd: snap.motd,
-            tps: snap.tps,
-            horizon_rev: snap
-                .horizon_rev
-                .or_else(|| Some(DEFAULT_HORIZON_REV.to_owned())),
-            last_error: None,
-        }),
-        Err(err) => {
-            push_diag_log(&state, format!("Status poll failed: {err}"));
-            Ok(TunnelStatusSnapshot {
-                connected: false,
-                local_bind_addr,
-                server_name: ticket.server_name,
-                server_endpoint_id: ticket.server_endpoint_id.to_string(),
-                client_endpoint_id: client_id,
-                path_kind: ConnectionPathKind::Unknown,
-                rtt_ms: None,
-                server_online: false,
-                players_online: 0,
-                max_players: 0,
-                motd: "Relay unreachable".to_owned(),
-                tps: None,
-                horizon_rev: Some(DEFAULT_HORIZON_REV.to_owned()),
-                last_error: Some(err.to_string()),
-            })
+    // 1. Primary: Iroh QUIC relay status/1 (works on LAN, Home mode, and external friends)
+    if let Some(raw_ticket) = effective_ticket.as_deref() {
+        match InviteTicket::decode(raw_ticket) {
+            Ok(ticket) => {
+                server_name = ticket.server_name.clone();
+                server_endpoint_id = ticket.server_endpoint_id.to_string();
+                match ensure_tunnel_started(&state, &ticket, settings.local_mc_port).await {
+                    Ok((ep, server_addr, bind)) => {
+                        local_bind_addr = bind;
+                        match poll_status(&ep, &server_addr).await {
+                            Ok((snap, path_kind, rtt_ms)) if snap.online => {
+                                let player_names = snap.resolved_player_names();
+                                return Ok(TunnelStatusSnapshot {
+                                    connected: true,
+                                    local_bind_addr,
+                                    server_name,
+                                    server_endpoint_id,
+                                    client_endpoint_id: client_id,
+                                    path_kind,
+                                    rtt_ms,
+                                    server_online: true,
+                                    players_online: snap.players_online,
+                                    max_players: snap.max_players,
+                                    player_names,
+                                    motd: snap.motd,
+                                    tps: snap.tps,
+                                    horizon_rev: snap
+                                        .horizon_rev
+                                        .or_else(|| Some(DEFAULT_HORIZON_REV.to_owned())),
+                                    last_error: None,
+                                });
+                            }
+                            Ok((_snap, _path_kind, _rtt_ms)) => {
+                                last_error = Some("Relay reported server offline".to_owned());
+                            }
+                            Err(err) => {
+                                push_diag_log(&state, format!("Relay status poll failed: {err}"));
+                                last_error = Some(err.to_string());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        push_diag_log(&state, format!("Tunnel start failed: {err}"));
+                        last_error = Some(err);
+                    }
+                }
+            }
+            Err(err) => {
+                last_error = Some(err.to_string());
+            }
         }
     }
+
+    // 2. Fallback: configured HTTP status URL (DUKE_STATUS_URL env or settings.status_url)
+    let status_url = std::env::var("DUKE_STATUS_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            settings
+                .status_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+
+    if let Some(url) = status_url {
+        let start = Instant::now();
+        match fetch_http_status(&url, Duration::from_millis(2500)).await {
+            Ok(payload) if payload.online => {
+                let rtt_ms = u64::try_from(start.elapsed().as_millis()).ok();
+                return Ok(snapshot_from_live_payload(
+                    payload,
+                    local_bind_addr,
+                    server_name,
+                    server_endpoint_id,
+                    client_id,
+                    ConnectionPathKind::Direct,
+                    rtt_ms,
+                ));
+            }
+            Ok(_) => {
+                last_error = Some("Status endpoint reported server offline".to_owned());
+            }
+            Err(err) => {
+                push_diag_log(&state, format!("HTTP status fallback failed: {err}"));
+                last_error = Some(err.to_string());
+            }
+        }
+    }
+
+    // 3. Fallback: direct Minecraft SLP ping if direct_server_addr is configured
+    let direct_addr = profile
+        .direct_server_addr
+        .as_deref()
+        .or(settings.direct_server_addr.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(addr) = direct_addr {
+        let start = Instant::now();
+        match query_direct_mc_slp(addr, Duration::from_millis(2000)).await {
+            Ok(payload) if payload.online => {
+                let rtt_ms = u64::try_from(start.elapsed().as_millis()).ok();
+                return Ok(snapshot_from_live_payload(
+                    payload,
+                    local_bind_addr,
+                    server_name,
+                    server_endpoint_id,
+                    client_id,
+                    ConnectionPathKind::Direct,
+                    rtt_ms,
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                push_diag_log(&state, format!("Direct SLP fallback failed: {err}"));
+                last_error = Some(err.to_string());
+            }
+        }
+    }
+
+    // 4. Clean offline fallback
+    let motd = if effective_ticket.is_none() {
+        "Paste an invite ticket to connect"
+    } else {
+        "Server Offline"
+    };
+    Ok(offline_status_snapshot(
+        local_bind_addr,
+        server_name,
+        server_endpoint_id,
+        client_id,
+        motd,
+        last_error,
+    ))
 }
 
 fn emit_prepare_progress(app: &AppHandle, progress: ResourcePrepareProgress) {

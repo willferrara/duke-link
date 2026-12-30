@@ -50,6 +50,7 @@ export interface TunnelStatusSnapshot {
   server_online: boolean;
   players_online: number;
   max_players: number;
+  player_names?: string[];
   motd: string;
   tps?: number | null;
   horizon_rev?: string | null;
