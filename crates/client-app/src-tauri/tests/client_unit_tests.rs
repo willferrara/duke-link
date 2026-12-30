@@ -9,7 +9,8 @@ use duke_link_client::launcher::{
     write_local_servers_dat, LauncherKind,
 };
 use duke_link_client::settings::{
-    load_profile, load_settings, save_profile_atomic, ClientSettings, PlayerProfile,
+    default_relay_ticket, load_profile, load_settings, save_profile_atomic, ClientSettings,
+    PlayerProfile, DEFAULT_OMEN_RELAY_TICKET,
 };
 use duke_link_client::sync::{
     map_horizon_target_rel_path, plan_manifest_delta, resolve_safe_instance_path,
@@ -461,5 +462,33 @@ fn test_deep_link_join_and_default_ticket_override() {
     assert_eq!(empty_settings.invite_ticket, None);
 
     let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&empty_dir);
+}
+
+#[test]
+fn test_baked_default_omen_ticket_is_valid() {
+    assert!(
+        !DEFAULT_OMEN_RELAY_TICKET.trim().is_empty(),
+        "baked default Omen ticket must be non-empty"
+    );
+    assert!(
+        DEFAULT_OMEN_RELAY_TICKET.starts_with("duke1:"),
+        "baked default Omen ticket must start with duke1:"
+    );
+
+    let empty_dir = make_temp_dir("baked_default_ticket");
+    let resolved = default_relay_ticket(&empty_dir).expect("default relay ticket must resolve");
+    assert!(resolved.starts_with("duke1:"));
+
+    let decoded = InviteTicket::decode(&resolved).expect("baked default ticket must decode");
+    assert_eq!(decoded.server_name, "Dukes Horizon");
+    assert!(decoded.relay_url.is_some());
+
+    let loaded = load_settings(&empty_dir).expect("load settings in fresh dir");
+    assert_eq!(
+        loaded.effective_invite_ticket(&empty_dir).as_deref(),
+        Some(resolved.as_str())
+    );
+
     let _ = fs::remove_dir_all(&empty_dir);
 }

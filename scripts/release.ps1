@@ -269,6 +269,9 @@ try {
         exit 1
     }
     $env:TAURI_SIGNING_PRIVATE_KEY = [System.IO.File]::ReadAllText($SigningKeyPath, [System.Text.UTF8Encoding]::new($false)).Trim()
+    if (-not (Test-Path env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+        $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
+    }
 
     Get-Process -Name "duke-link-client" -ErrorAction SilentlyContinue | Stop-Process -Force
 
@@ -285,7 +288,14 @@ try {
     }
 
     $nsisDir = Join-Path $repoRoot "target\release\bundle\nsis"
-    $nsisExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $nsisExe = Get-ChildItem -Path $nsisDir -Filter "*_${cargoVersion}_*-setup.exe" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+    if (-not $nsisExe) {
+        $nsisExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+    }
     $uploadExe = if ($nsisExe) { $nsisExe.FullName } else { $releaseBin }
     if (-not (Test-Path $uploadExe)) {
         Write-Error "No release executable found under target\release\"

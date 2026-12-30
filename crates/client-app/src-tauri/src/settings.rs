@@ -134,7 +134,11 @@ pub fn resolve_data_dir() -> PathBuf {
     PathBuf::from("data")
 }
 
-/// Optional compile-time baked default Omen relay invite ticket (`duke1:...`).
+/// Baked live Omen 16 relay invite ticket (`duke1:...`) so friends have zero
+/// "Not configured" setup state out of the box.
+pub const DEFAULT_OMEN_RELAY_TICKET: &str = "duke1:eyJzZXJ2ZXJfZW5kcG9pbnRfaWQiOiI3MzYyN2E1MDhkMjE1NjVhZDVhMWVhODUxMThhY2I1ZmNkMjUzOTMyMjU5ZDAxNWRmYjc0ODZlZTE1N2FhM2E1Iiwic2VydmVyX25hbWUiOiJEdWtlcyBIb3Jpem9uIiwicmVsYXlfdXJsIjoiaHR0cHM6Ly91c2UxLTEucmVsYXkubjAuaXJvaC5saW5rLi8ifQ";
+
+/// Optional compile-time override for the baked default Omen relay invite ticket (`duke1:...`).
 /// Can be set at release build time via `DUKE_DEFAULT_INVITE_TICKET` or overridden at runtime
 /// by `default-ticket.txt`, `settings.json`, or a `dukelink://join/<ticket>` deep link.
 pub const BAKED_DEFAULT_RELAY_TICKET: Option<&str> = option_env!("DUKE_DEFAULT_INVITE_TICKET");
@@ -143,6 +147,7 @@ pub const BAKED_DEFAULT_RELAY_TICKET: Option<&str> = option_env!("DUKE_DEFAULT_I
 /// 1. `<data_dir>/default-ticket.txt`
 /// 2. `<exe_dir>/default-ticket.txt`
 /// 3. Compile-time `DUKE_DEFAULT_INVITE_TICKET`
+/// 4. Baked live Omen 16 relay ticket (`DEFAULT_OMEN_RELAY_TICKET`)
 pub fn default_relay_ticket(data_dir: &Path) -> Option<String> {
     let data_ticket = data_dir.join("default-ticket.txt");
     if let Ok(raw) = fs::read_to_string(&data_ticket) {
@@ -167,6 +172,7 @@ pub fn default_relay_ticket(data_dir: &Path) -> Option<String> {
     BAKED_DEFAULT_RELAY_TICKET
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or(Some(DEFAULT_OMEN_RELAY_TICKET))
         .map(ToOwned::to_owned)
 }
 

@@ -1,23 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AppShell } from "@astryxdesign/core/AppShell";
-import { Badge } from "@astryxdesign/core/Badge";
-import { Button } from "@astryxdesign/core/Button";
-import { Card } from "@astryxdesign/core/Card";
-import { Collapsible } from "@astryxdesign/core/Collapsible";
-import { Dialog } from "@astryxdesign/core/Dialog";
-import { Heading } from "@astryxdesign/core/Heading";
-import { HStack } from "@astryxdesign/core/HStack";
-import { ProgressBar } from "@astryxdesign/core/ProgressBar";
-import { Text } from "@astryxdesign/core/Text";
-import { TextInput } from "@astryxdesign/core/TextInput";
-import { Toast } from "@astryxdesign/core/Toast";
-import { VStack } from "@astryxdesign/core/VStack";
+import worldMapPreview from "./assets/world-map-preview.png";
+import "./launcher.css";
 
 import {
   type ClientBootstrapState,
   type HorizonLayout,
   type PlayResult,
-  type SpawnedHorizon,
   type SyncProgressEvent,
   type TunnelStatusSnapshot,
   invokeCommand,
@@ -27,6 +15,8 @@ import {
 } from "./tauri";
 
 const DEFAULT_REV = "fbf1ec3";
+const POLL_INTERVAL_MS = 15_000;
+const USERNAME_PATTERN = /^[A-Za-z0-9_]{3,16}$/;
 
 interface ToastMessage {
   id: number;
@@ -34,11 +24,31 @@ interface ToastMessage {
   type: "info" | "error";
 }
 
+function GearIcon() {
+  return (
+    <svg
+      width="17"
+      height="17"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </svg>
+  );
+}
+
 export function App() {
   const [bootstrap, setBootstrap] = useState<ClientBootstrapState | null>(null);
   const [status, setStatus] = useState<TunnelStatusSnapshot | null>(null);
   const [inviteTicket, setInviteTicket] = useState("");
-  const [playerName, setPlayerName] = useState("Player");
+  const [playerName, setPlayerName] = useState("");
+  const [nameError, setNameError] = useState<string | null>(null);
   const [installDir, setInstallDir] = useState("");
   const [directServer, setDirectServer] = useState("");
   const [syncProgress, setSyncProgress] = useState<SyncProgressEvent | null>(
@@ -46,17 +56,24 @@ export function App() {
   );
   const [logs, setLogs] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [diagOpen, setDiagOpen] = useState(false);
-  const [logDialogOpen, setLogDialogOpen] = useState(false);
+  const [savingAdv, setSavingAdv] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
-  const [footnote, setFootnote] = useState(
-    "Local QUIC tunnel binds 127.0.0.1:25565 on launch."
+
+  const showToast = useCallback(
+    (text: string, type: "info" | "error" = "info") => {
+      setToast({ id: Date.now(), text, type });
+    },
+    []
   );
 
-  const showToast = useCallback((text: string, type: "info" | "error" = "info") => {
-    setToast({ id: Date.now(), text, type });
-  }, []);
+  useEffect(() => {
+    if (!toast) {
+      return;
+    }
+    const timer = window.setTimeout(() => setToast(null), 4200);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   const refreshLogs = useCallback(async () => {
     if (!isTauriAvailable()) {
@@ -80,19 +97,18 @@ export function App() {
       );
       setStatus(snap);
       await refreshLogs();
-    } catch (err) {
-      setFootnote(`Status error: ${String(err)}`);
+    } catch {
+      // Leave status in offline state on transient poll error.
     }
   }, [refreshLogs]);
 
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
+    let unlistenSync: (() => void) | null = null;
     let unlistenDeepLink: (() => void) | null = null;
     let pollTimer: number | null = null;
 
     async function init() {
       if (!isTauriAvailable()) {
-        setFootnote("Preview mode (Tauri desktop IPC not attached).");
         return;
       }
       try {
@@ -101,9 +117,9 @@ export function App() {
         );
         setBootstrap(state);
         setInviteTicket(state.settings.invite_ticket ?? "");
-        setPlayerName(
-          state.profile.player_name || state.settings.username || "Player"
-        );
+        const savedName =
+          state.profile.player_name || state.settings.username || "";
+        setPlayerName(savedName === "Player" ? "" : savedName);
         const preferredInstall =
           state.profile.horizon_install_dir ??
           state.settings.instance_dir ??
@@ -117,30 +133,29 @@ export function App() {
         );
         setLogs(state.diagnostic_logs);
 
-        unlisten = await listenSyncProgress((evt) => {
+        unlistenSync = await listenSyncProgress((evt) => {
           setSyncProgress(evt);
         });
 
         unlistenDeepLink = await listenDeepLinkJoin((evt) => {
           setInviteTicket(evt.ticket);
-          setFootnote(`Joined ${evt.server_name} via dukelink:// deep link.`);
-          showToast(`Server updated to ${evt.server_name} via deep link.`, "info");
+          showToast(`Server updated to ${evt.server_name}.`, "info");
           void refreshStatus();
         });
 
         await refreshStatus();
         pollTimer = window.setInterval(() => {
           void refreshStatus();
-        }, 10000);
+        }, POLL_INTERVAL_MS);
       } catch (err) {
-        setFootnote(`Init failed: ${String(err)}`);
+        showToast(String(err), "error");
       }
     }
 
     void init();
     return () => {
-      if (unlisten) {
-        unlisten();
+      if (unlistenSync) {
+        unlistenSync();
       }
       if (unlistenDeepLink) {
         unlistenDeepLink();
@@ -152,27 +167,12 @@ export function App() {
   }, [refreshStatus, showToast]);
 
   const isOnline = Boolean(status?.connected && status?.server_online);
-  const statusBadgeLabel = isOnline
-    ? "Online"
-    : status?.connected
-      ? "Relay Ready"
-      : "Offline";
-  const statusBadgeVariant = isOnline
-    ? "success"
-    : status?.connected
-      ? "warning"
-      : "neutral";
-
   const horizonRev =
     status?.horizon_rev ?? bootstrap?.horizon_rev ?? DEFAULT_REV;
-
   const tpsText =
     typeof status?.tps === "number" ? status.tps.toFixed(1) : "--";
   const pingText =
-    typeof status?.rtt_ms === "number" ? `${status.rtt_ms} ms` : "-- ms";
-  const playersText = isOnline
-    ? `${status?.players_online ?? 0} / ${status?.max_players ?? 0}`
-    : "-- / --";
+    typeof status?.rtt_ms === "number" ? `${status.rtt_ms} ms` : "--";
   const transportText =
     status?.path_kind === "direct"
       ? "Direct"
@@ -195,56 +195,39 @@ export function App() {
     return syncProgress.stage === "complete" ? 100 : 0;
   }, [syncProgress]);
 
-  const syncStageLabel = useMemo(() => {
-    if (!syncProgress) {
-      return "Ready to Sync (.hpack / .hmod)";
-    }
-    if (syncProgress.stage === "complete") {
-      return "Pack Verified (BLAKE3 + SHA-256)";
-    }
-    if (syncProgress.stage === "downloading") {
-      return "Syncing Horizon Pack";
-    }
-    return "Connecting to Relay";
-  }, [syncProgress]);
+  const showSyncBar = Boolean(
+    busy && syncProgress && syncProgress.stage !== "complete"
+  );
 
-  const handleSave = useCallback(async () => {
+  const validateName = useCallback((raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return "Please enter your in-game name.";
+    }
+    if (!USERNAME_PATTERN.test(trimmed)) {
+      return "Use 3–16 letters, numbers, or underscores.";
+    }
+    return null;
+  }, []);
+
+  const handleJoinServer = useCallback(async () => {
+    if (busy) {
+      return;
+    }
+    const validationErr = validateName(playerName);
+    if (validationErr) {
+      setNameError(validationErr);
+      return;
+    }
+    setNameError(null);
+
     if (!isTauriAvailable()) {
-      showToast("Desktop IPC unavailable in preview.", "error");
+      showToast("Desktop launcher IPC unavailable in preview.", "error");
       return;
     }
-    setSaving(true);
-    try {
-      const updated = await invokeCommand<ClientBootstrapState>("save_config", {
-        inviteTicket: inviteTicket.trim(),
-        username: playerName.trim(),
-        horizonInstallDir: installDir.trim() || null,
-        directServerAddr: directServer.trim() || null,
-      });
-      setBootstrap(updated);
-      setLogs(updated.diagnostic_logs);
-      showToast("Saved profile.toml and connection settings.", "info");
-      await refreshStatus();
-    } catch (err) {
-      showToast(String(err), "error");
-    } finally {
-      setSaving(false);
-    }
-  }, [
-    directServer,
-    installDir,
-    inviteTicket,
-    playerName,
-    refreshStatus,
-    showToast,
-  ]);
 
-  const handleSyncAndPlay = useCallback(async () => {
-    if (!isTauriAvailable() || busy) {
-      return;
-    }
     setBusy(true);
-    setFootnote("Connecting P2P tunnel and verifying Horizon pack files...");
+    setSyncProgress(null);
     try {
       await invokeCommand<ClientBootstrapState>("save_config", {
         inviteTicket: inviteTicket.trim(),
@@ -252,22 +235,16 @@ export function App() {
         horizonInstallDir: installDir.trim() || null,
         directServerAddr: directServer.trim() || null,
       });
+
       const result = await invokeCommand<PlayResult>("sync_and_play");
-      const crashNote = result.launch.crash_log_uploaded
-        ? ` Crash log uploaded (${result.launch.crash_log_uploaded}).`
-        : "";
-      setFootnote(
-        `Session ended (exit ${result.launch.exit_code}).${crashNote}`
-      );
-      showToast(
-        `Synced ${result.sync.downloaded_files} file(s), skipped ${result.sync.skipped_files}.`,
-        "info"
-      );
+      if (result.launch.crash_log_uploaded) {
+        showToast("Session ended unexpectedly; crash report uploaded.", "error");
+      }
     } catch (err) {
-      setFootnote(`Launch failed: ${String(err)}`);
       showToast(String(err), "error");
     } finally {
       setBusy(false);
+      setSyncProgress(null);
       await refreshStatus();
     }
   }, [
@@ -278,42 +255,55 @@ export function App() {
     playerName,
     refreshStatus,
     showToast,
+    validateName,
   ]);
 
-  const handleDirectLaunch = useCallback(async () => {
-    if (!isTauriAvailable() || busy) {
+  const handleSaveAdvanced = useCallback(async () => {
+    if (!isTauriAvailable()) {
+      showToast("Desktop IPC unavailable in preview.", "error");
       return;
     }
-    setBusy(true);
+    const effectiveName = playerName.trim() || "Player";
+    const validationErr = validateName(effectiveName);
+    if (validationErr) {
+      showToast(validationErr, "error");
+      return;
+    }
+    setSavingAdv(true);
     try {
-      const spawned = await invokeCommand<SpawnedHorizon>(
-        "launch_horizon_client",
-        {
-          playerName: playerName.trim() || null,
-          installDir: installDir.trim() || null,
-          serverAddr: directServer.trim() || null,
-        }
-      );
-      setFootnote(
-        `Launched horizon-client (PID ${spawned.pid ?? "?"}) as ${spawned.player_name} -> ${spawned.server_addr}`
-      );
-      showToast(`Horizon client started as ${spawned.player_name}`, "info");
-      await refreshLogs();
+      const updated = await invokeCommand<ClientBootstrapState>("save_config", {
+        inviteTicket: inviteTicket.trim(),
+        username: effectiveName,
+        horizonInstallDir: installDir.trim() || null,
+        directServerAddr: directServer.trim() || null,
+      });
+      setBootstrap(updated);
+      setLogs(updated.diagnostic_logs);
+      showToast("Advanced settings saved.", "info");
+      await refreshStatus();
     } catch (err) {
       showToast(String(err), "error");
     } finally {
-      setBusy(false);
+      setSavingAdv(false);
     }
-  }, [busy, directServer, installDir, playerName, refreshLogs, showToast]);
+  }, [
+    directServer,
+    installDir,
+    inviteTicket,
+    playerName,
+    refreshStatus,
+    showToast,
+    validateName,
+  ]);
 
   const diagnosticBundle = useMemo(() => {
     const lines = [
       `Duke Link Diagnostics (Horizon ${horizonRev})`,
       `Client Endpoint ID: ${bootstrap?.client_endpoint_id ?? "unavailable"}`,
-      `Server Endpoint ID: ${status?.server_endpoint_id || "unconfigured"}`,
+      `Server Endpoint ID: ${status?.server_endpoint_id || "baked-default"}`,
       `Local Tunnel Bind:  ${status?.local_bind_addr ?? "127.0.0.1:25565"}`,
       `Transport Path:     ${transportText} (RTT: ${pingText}, TPS: ${tpsText})`,
-      `Player Name:        ${playerName}`,
+      `Player Name:        ${playerName || "unset"}`,
       `Horizon Install:    ${installDir || "auto"}`,
       `Data Dir:           ${bootstrap?.data_dir ?? "portable ./data"}`,
       "--- Recent Events ---",
@@ -340,7 +330,7 @@ export function App() {
       }
       try {
         await navigator.clipboard.writeText(content);
-        showToast(`${label} copied to clipboard.`, "info");
+        showToast(`${label} copied.`, "info");
       } catch {
         showToast(`Failed to copy ${label}.`, "error");
       }
@@ -351,293 +341,266 @@ export function App() {
   const detectedInstalls: HorizonLayout[] =
     bootstrap?.detected_horizon_installs ?? [];
 
+  const statusText = isOnline
+    ? `Online · ${status?.players_online ?? 0} / ${status?.max_players ?? 20} Players`
+    : "Server Offline";
+
   return (
-    <AppShell contentPadding={4} height="fill">
-      <VStack gap={4} maxWidth={680} width="100%">
-        {/* Connection Header */}
-        <Card padding={4} elevation="low">
-          <VStack gap={3}>
-            <HStack justify="between" align="center" wrap="wrap" gap={2}>
-              <VStack gap={0.5}>
-                <HStack gap={2} align="center" wrap="wrap">
-                  <Heading level={2}>
-                    {status?.server_name ||
-                      bootstrap?.server_name ||
-                      "Duke Link"}
-                  </Heading>
-                  <Badge
-                    label={statusBadgeLabel}
-                    variant={statusBadgeVariant}
-                  />
-                  <Badge label={`Horizon ${horizonRev}`} variant="info" />
-                </HStack>
-                <Text type="supporting" color="secondary">
-                  {status?.last_error ??
-                    status?.motd ??
-                    "Horizon MC 26.4.1 P2P Friend Joiner (Zero Microsoft Login)"}
-                </Text>
-              </VStack>
-              <Button
-                label="Refresh"
-                variant="secondary"
-                size="sm"
-                onClick={() => void refreshStatus()}
-              />
-            </HStack>
+    <div className="launcher-root">
+      {/* Hero 5,000m World Map Banner */}
+      <header className="hero-banner">
+        <img
+          src={worldMapPreview}
+          alt="Dukes Horizon 5,000m World Map"
+          className="hero-map-img"
+          draggable={false}
+        />
+        <div className="hero-gradient" />
 
-            <HStack gap={4} wrap="wrap" justify="between">
-              <VStack gap={0.5}>
-                <Text type="label" color="secondary">
-                  TPS
-                </Text>
-                <Text type="code" hasTabularNumbers>
-                  {tpsText}
-                </Text>
-              </VStack>
-              <VStack gap={0.5}>
-                <Text type="label" color="secondary">
-                  Ping
-                </Text>
-                <Text type="code" hasTabularNumbers>
-                  {pingText}
-                </Text>
-              </VStack>
-              <VStack gap={0.5}>
-                <Text type="label" color="secondary">
-                  Players
-                </Text>
-                <Text type="code" hasTabularNumbers>
-                  {playersText}
-                </Text>
-              </VStack>
-              <VStack gap={0.5}>
-                <Text type="label" color="secondary">
-                  Transport
-                </Text>
-                <Text type="code">{transportText}</Text>
-              </VStack>
-            </HStack>
-          </VStack>
-        </Card>
+        <button
+          type="button"
+          className="gear-btn"
+          title="Advanced settings"
+          aria-label="Advanced settings"
+          onClick={() => setAdvancedOpen(true)}
+        >
+          <GearIcon />
+        </button>
 
-        {/* Quick Join Card */}
-        <Card padding={4} elevation="low">
-          <VStack gap={3}>
-            <Heading level={3}>Quick Join</Heading>
+        <div className="hero-overlay-content">
+          <h1 className="hero-title">Dukes Horizon</h1>
+          <div className={`status-pill ${isOnline ? "online" : "offline"}`}>
+            <span className={`status-dot ${isOnline ? "online" : "offline"}`} />
+            <span>{statusText}</span>
+          </div>
+        </div>
+      </header>
 
-            <TextInput
-              label="Invite Ticket (duke1:...)"
-              value={inviteTicket}
-              onChange={(val) => setInviteTicket(val)}
-              placeholder="duke1:..."
-              description="Paste the invite ticket from your host."
-            />
-
-            <TextInput
-              label="Minecraft Name"
-              value={playerName}
-              onChange={(val) => setPlayerName(val)}
-              placeholder="PlayerName"
-              description="Saved locally in ./data/profile.toml (3-16 chars, no Microsoft login required)."
-              isRequired
-            />
-
-            <TextInput
-              label="Horizon Install Folder"
-              value={installDir}
-              onChange={(val) => setInstallDir(val)}
-              placeholder="Auto-detected Horizon folder"
-              description="Contains client/, resources/, and game/horizon-mods/."
-              isOptional
-            />
-
-            {detectedInstalls.length > 0 && (
-              <HStack gap={2} wrap="wrap" align="center">
-                <Text type="supporting" color="secondary">
-                  Detected:
-                </Text>
-                {detectedInstalls.map((inst) => (
-                  <Button
-                    key={inst.install_root}
-                    label={inst.install_root}
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setInstallDir(inst.install_root)}
-                  />
-                ))}
-              </HStack>
-            )}
-
-            <VStack gap={1.5}>
-              <ProgressBar
-                label={syncStageLabel}
-                value={syncPercent}
-                max={100}
-                hasValueLabel
-                variant={
-                  syncProgress?.stage === "complete" ? "success" : "accent"
-                }
-              />
-              <HStack justify="between" wrap="wrap" gap={2}>
-                <Text type="supporting" color="secondary">
-                  {syncProgress?.current_file ||
-                    (syncProgress?.stage === "complete"
-                      ? "All .hpack / .hmod files verified"
-                      : "Waiting for Sync & Play")}
-                </Text>
-                <Text type="code" color="secondary" hasTabularNumbers>
-                  {syncProgress
-                    ? `${syncProgress.files_done}/${syncProgress.files_total} files · ${syncProgress.mbps.toFixed(1)} MB/s`
-                    : "0/0 files · 0.0 MB/s"}
-                </Text>
-              </HStack>
-            </VStack>
-
-            <HStack gap={2} wrap="wrap">
-              <Button
-                label={busy ? "Syncing & Launching..." : "Sync & Play"}
-                variant="primary"
-                size="lg"
-                isLoading={busy}
-                onClick={() => void handleSyncAndPlay()}
-              />
-              <Button
-                label="Launch Client"
-                variant="secondary"
-                size="lg"
-                isDisabled={busy}
-                onClick={() => void handleDirectLaunch()}
-              />
-              <Button
-                label="Save Profile"
-                variant="ghost"
-                size="lg"
-                isLoading={saving}
-                onClick={() => void handleSave()}
-              />
-            </HStack>
-
-            <Text type="supporting" color="secondary">
-              {footnote}
-            </Text>
-          </VStack>
-        </Card>
-
-        {/* Diagnostics / Logs Drawer */}
-        <Card padding={4} variant="muted">
-          <Collapsible
-            isOpen={diagOpen}
-            onOpenChange={setDiagOpen}
-            trigger={
-              <HStack justify="between" align="center" width="100%">
-                <Text weight="semibold">Diagnostics &amp; Tunnel Logs</Text>
-                <Badge
-                  label={`${logs.length} events`}
-                  variant="neutral"
-                />
-              </HStack>
-            }
-          >
-            <VStack gap={3} paddingBlockStart={3}>
-              <VStack gap={1}>
-                <Text type="label" color="secondary">
-                  Your Endpoint ID (share with host allowlist)
-                </Text>
-                <HStack gap={2} align="center" wrap="wrap">
-                  <Text type="code" wordBreak="break-all">
-                    {bootstrap?.client_endpoint_id ?? "loading..."}
-                  </Text>
-                  <Button
-                    label="Copy ID"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() =>
-                      void handleCopyText(
-                        bootstrap?.client_endpoint_id ?? "",
-                        "Endpoint ID"
-                      )
-                    }
-                  />
-                </HStack>
-              </VStack>
-
-              <TextInput
-                label="Direct Server Override (optional)"
-                value={directServer}
-                onChange={(val) => setDirectServer(val)}
-                placeholder="Leave blank to use P2P tunnel (127.0.0.1:25565)"
-                isOptional
-              />
-
-              <HStack gap={2} wrap="wrap">
-                <Button
-                  label="Copy Diagnostic Log"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() =>
-                    void handleCopyText(diagnosticBundle, "Diagnostic log")
-                  }
-                />
-                <Button
-                  label="Inspect Full Log"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setLogDialogOpen(true)}
-                />
-              </HStack>
-
-              <VStack gap={1}>
-                {logs.slice(-6).map((line, idx) => (
-                  <Text key={`${idx}-${line}`} type="code" color="secondary">
-                    {line}
-                  </Text>
-                ))}
-              </VStack>
-            </VStack>
-          </Collapsible>
-        </Card>
-
-        {toast && (
-          <Toast
-            key={toast.id}
-            body={toast.text}
-            type={toast.type}
-            isAutoHide
-            autoHideDuration={4000}
-            onDismiss={() => setToast(null)}
+      {/* Focused 1-Click Join Body */}
+      <main className="launcher-body">
+        <div className="field-group">
+          <label htmlFor="in-game-name" className="field-label">
+            In-Game Name
+          </label>
+          <input
+            id="in-game-name"
+            type="text"
+            className={`username-input${nameError ? " has-error" : ""}`}
+            placeholder="Enter your username"
+            value={playerName}
+            maxLength={16}
+            autoComplete="off"
+            spellCheck={false}
+            disabled={busy}
+            onChange={(e) => {
+              setPlayerName(e.target.value);
+              if (nameError) {
+                setNameError(null);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                void handleJoinServer();
+              }
+            }}
           />
+          {nameError && <div className="inline-error">{nameError}</div>}
+        </div>
+
+        {showSyncBar && syncProgress && (
+          <div className="sync-strip">
+            <div className="sync-strip-header">
+              <span>
+                {syncProgress.current_file
+                  ? `Updating ${syncProgress.current_file}`
+                  : "Updating game files..."}
+              </span>
+              <span className="sync-strip-meta">
+                {syncProgress.files_done}/{syncProgress.files_total} ·{" "}
+                {syncProgress.mbps.toFixed(1)} MB/s
+              </span>
+            </div>
+            <div className="sync-track">
+              <div
+                className="sync-fill"
+                style={{ width: `${Math.max(4, syncPercent)}%` }}
+              />
+            </div>
+          </div>
         )}
 
-        <Dialog
-          isOpen={logDialogOpen}
-          onOpenChange={setLogDialogOpen}
-          width={560}
-          padding={4}
+        <button
+          type="button"
+          className="join-btn"
+          disabled={busy}
+          onClick={() => void handleJoinServer()}
         >
-          <VStack gap={3}>
-            <Heading level={3}>Tunnel &amp; Sync Diagnostics</Heading>
-            <Text type="code" wordBreak="break-word">
-              {diagnosticBundle}
-            </Text>
-            <HStack gap={2} justify="end">
-              <Button
-                label="Copy Log"
-                variant="primary"
-                size="sm"
-                onClick={() =>
-                  void handleCopyText(diagnosticBundle, "Diagnostic log")
-                }
-              />
-              <Button
-                label="Close"
-                variant="secondary"
-                size="sm"
-                onClick={() => setLogDialogOpen(false)}
-              />
-            </HStack>
-          </VStack>
-        </Dialog>
-      </VStack>
-    </AppShell>
+          {busy && <span className="spinner" />}
+          <span>{busy ? "JOINING SERVER..." : "JOIN SERVER"}</span>
+        </button>
+      </main>
+
+      {/* Collapsed Advanced Modal */}
+      {advancedOpen && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setAdvancedOpen(false);
+            }
+          }}
+        >
+          <div className="modal-card" role="dialog" aria-label="Advanced settings">
+            <div className="modal-header">
+              <h2 className="modal-title">Advanced &amp; Diagnostics</h2>
+              <button
+                type="button"
+                className="modal-close"
+                aria-label="Close"
+                onClick={() => setAdvancedOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="modal-body">
+              {/* Live Telemetry + Manual Refresh */}
+              <div className="metrics-grid">
+                <div className="metric-box">
+                  <span className="metric-label">TPS</span>
+                  <span className="metric-value">{tpsText}</span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Ping</span>
+                  <span className="metric-value">{pingText}</span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Transport</span>
+                  <span className="metric-value">{transportText}</span>
+                </div>
+              </div>
+
+              <div className="adv-row">
+                <button
+                  type="button"
+                  className="adv-btn"
+                  onClick={() => void refreshStatus()}
+                >
+                  Refresh Status
+                </button>
+                <button
+                  type="button"
+                  className="adv-btn"
+                  onClick={() =>
+                    void handleCopyText(
+                      bootstrap?.client_endpoint_id ?? "",
+                      "Endpoint ID"
+                    )
+                  }
+                >
+                  Copy Client ID
+                </button>
+                <button
+                  type="button"
+                  className="adv-btn"
+                  onClick={() =>
+                    void handleCopyText(diagnosticBundle, "Diagnostics")
+                  }
+                >
+                  Copy Logs
+                </button>
+              </div>
+
+              {/* Invite Ticket Override */}
+              <div className="field-group">
+                <label htmlFor="adv-ticket" className="adv-label">
+                  Invite Ticket Override
+                </label>
+                <input
+                  id="adv-ticket"
+                  type="text"
+                  className="adv-input"
+                  value={inviteTicket}
+                  onChange={(e) => setInviteTicket(e.target.value)}
+                  placeholder="Leave blank to use default Dukes Horizon ticket"
+                />
+                <span className="adv-hint">
+                  Supports dukelink://join/&lt;ticket&gt; deep-link overrides.
+                </span>
+              </div>
+
+              {/* Horizon Install Folder */}
+              <div className="field-group">
+                <label htmlFor="adv-install" className="adv-label">
+                  Horizon Install Folder
+                </label>
+                <input
+                  id="adv-install"
+                  type="text"
+                  className="adv-input"
+                  value={installDir}
+                  onChange={(e) => setInstallDir(e.target.value)}
+                  placeholder="Auto-detected Horizon folder"
+                />
+                {detectedInstalls.length > 0 && (
+                  <div className="adv-row">
+                    {detectedInstalls.map((inst) => (
+                      <button
+                        key={inst.install_root}
+                        type="button"
+                        className="adv-btn"
+                        onClick={() => setInstallDir(inst.install_root)}
+                      >
+                        {inst.install_root}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Direct Server Override */}
+              <div className="field-group">
+                <label htmlFor="adv-direct" className="adv-label">
+                  Direct Server Override (Optional)
+                </label>
+                <input
+                  id="adv-direct"
+                  type="text"
+                  className="adv-input"
+                  value={directServer}
+                  onChange={(e) => setDirectServer(e.target.value)}
+                  placeholder="Leave blank to use P2P tunnel"
+                />
+              </div>
+
+              <div className="adv-row">
+                <button
+                  type="button"
+                  className="adv-btn primary"
+                  disabled={savingAdv}
+                  onClick={() => void handleSaveAdvanced()}
+                >
+                  {savingAdv ? "Saving..." : "Save Settings"}
+                </button>
+              </div>
+
+              {/* Diagnostics & Tunnel Logs */}
+              <div className="field-group">
+                <span className="adv-label">
+                  Diagnostics &amp; Tunnel Logs (Horizon {horizonRev})
+                </span>
+                <div className="log-box">{diagnosticBundle}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toast && (
+        <div className={`toast-banner${toast.type === "error" ? " error" : ""}`}>
+          <span>{toast.text}</span>
+        </div>
+      )}
+    </div>
   );
 }

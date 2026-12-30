@@ -205,12 +205,9 @@ fn save_config(
     state: State<'_, AppState>,
 ) -> Result<ClientBootstrapState, String> {
     let trimmed_ticket = invite_ticket.trim();
-    let server_name = if !trimmed_ticket.is_empty() {
-        let ticket = InviteTicket::decode(trimmed_ticket).map_err(|e| e.to_string())?;
-        Some(ticket.server_name)
-    } else {
-        None
-    };
+    if !trimmed_ticket.is_empty() {
+        InviteTicket::decode(trimmed_ticket).map_err(|e| e.to_string())?;
+    }
     validate_username(&username).map_err(|e| e.to_string())?;
 
     let cleaned_install = horizon_install_dir
@@ -236,6 +233,12 @@ fn save_config(
         guard.direct_server_addr = cleaned_direct.clone();
         guard.clone()
     };
+
+    let server_name = updated_settings
+        .effective_invite_ticket(&state.data_dir)
+        .as_deref()
+        .and_then(|raw| InviteTicket::decode(raw).ok())
+        .map(|t| t.server_name);
 
     let updated_profile = {
         let mut guard = state
