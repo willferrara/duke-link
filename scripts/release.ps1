@@ -47,7 +47,7 @@ function Invoke-SafeSsh {
         [Parameter(Mandatory = $true)][string]$Script,
         [int]$TimeoutMs = 30000
     )
-    $b64 = [Convert]::ToBase64String([System.Text.UTF8Encoding]::new($false).GetBytes($Script))
+    $lfScript = $Script.Replace("`r`n", "`n").Replace("`r", "`n"); $b64 = [Convert]::ToBase64String([System.Text.UTF8Encoding]::new($false).GetBytes($lfScript))
     $out = [System.IO.Path]::GetTempFileName()
     $err = [System.IO.Path]::GetTempFileName()
     try {
@@ -83,7 +83,7 @@ function Invoke-SafeScp {
     $err = [System.IO.Path]::GetTempFileName()
     try {
         $p = Start-Process -FilePath "scp.exe" `
-            -ArgumentList @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", $LocalPath, $RemoteSpec) `
+            -ArgumentList @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "`"$LocalPath`"", "`"$RemoteSpec`"") `
             -RedirectStandardOutput $out `
             -RedirectStandardError $err `
             -NoNewWindow -PassThru
