@@ -8,14 +8,15 @@ use std::sync::{Arc, Mutex};
 use duke_link_client::deeplink::{apply_deep_link_ticket, DeepLinkAction, DeepLinkJoinEvent};
 use duke_link_client::launcher::{
     detect_horizon_installs, detect_minecraft_installs, launch_and_watch_horizon,
-    resolve_horizon_layout, spawn_horizon_client, validate_username, DetectedInstall,
-    HorizonLayout, LaunchOutcome, SpawnedHorizon,
+    resolve_horizon_layout, resolve_or_prepare_resources, spawn_horizon_client_with_resources,
+    validate_username, DetectedInstall, HorizonLayout, LaunchOutcome, ResourcePrepareProgress,
+    SpawnedHorizon,
 };
 use duke_link_client::settings::{
     load_or_create_client_key, load_profile, load_settings, resolve_data_dir, save_profile_atomic,
     save_settings_atomic, ClientSettings, PlayerProfile,
 };
-use duke_link_client::sync::{sync_pack_over_quic, SyncSummary};
+use duke_link_client::sync::{sync_pack_over_quic, SyncProgressEvent, SyncSummary};
 use duke_link_client::tunnel::{
     build_endpoint_addr, poll_status, start_tunnel_to_addr, ConnectionPathKind, TunnelHandle,
     TunnelStatusSnapshot,
@@ -421,11 +422,33 @@ async fn poll_server_status(state: State<'_, AppState>) -> Result<TunnelStatusSn
     }
 }
 
+fn emit_prepare_progress(app: &AppHandle, progress: ResourcePrepareProgress) {
+    let pct = (progress.fraction.clamp(0.0, 1.0) * 100.0).round() as usize;
+    let permille = (progress.fraction.clamp(0.0, 1.0) * 1000.0).round() as u64;
+    let _ = app.emit(
+        "sync-progress",
+        SyncProgressEvent {
+            stage: if permille >= 1000 {
+                "complete".to_owned()
+            } else {
+                "prepare".to_owned()
+            },
+            current_file: progress.message,
+            files_done: pct,
+            files_total: 100,
+            bytes_done: permille,
+            bytes_total: 1000,
+            mbps: 0.0,
+        },
+    );
+}
+
 #[tauri::command]
 async fn launch_horizon_client(
     player_name: Option<String>,
     install_dir: Option<String>,
     server_addr: Option<String>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SpawnedHorizon, String> {
     let settings = snapshot_settings(&state)?;
@@ -470,9 +493,27 @@ async fn launch_horizon_client(
         )
     };
 
-    let spawned =
-        spawn_horizon_client(&install_root, &effective_name, &server_name, &target_server)
-            .map_err(|e| e.to_string())?;
+    let layout = resolve_horizon_layout(&install_root);
+    let client_bin = layout.client_bin.ok_or_else(|| {
+        format!(
+            "horizon-client executable not found in {}",
+            install_root.display()
+        )
+    })?;
+    let resolved = resolve_or_prepare_resources(&install_root, &client_bin, |progress| {
+        emit_prepare_progress(&app, progress);
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let spawned = spawn_horizon_client_with_resources(
+        &install_root,
+        Some(&resolved.resources_dir),
+        &effective_name,
+        &server_name,
+        &target_server,
+    )
+    .map_err(|e| e.to_string())?;
 
     push_diag_log(
         &state,
@@ -551,6 +592,7 @@ async fn sync_and_play(app: AppHandle, state: State<'_, AppState>) -> Result<Pla
         settings.local_mc_port,
         &ep,
         &server_addr,
+        |progress| emit_prepare_progress(&app, progress),
     )
     .await
     .map_err(|e| e.to_string())?;

@@ -7,10 +7,44 @@ use iroh::{Endpoint, EndpointAddr};
 use serde::{Deserialize, Serialize};
 use shared_protocol::manifest::{atomic_write_bytes, ManifestError};
 use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::tunnel::upload_crash_log;
+
+/// Structured error code prefix returned when Minecraft 26.4.1 resources are not prepared yet.
+pub const RESOURCES_NOT_PREPARED_CODE: &str = "RESOURCES_NOT_PREPARED";
+
+/// Target Minecraft version pinned by Horizon 26.4.1.
+pub const TARGET_MINECRAFT_VERSION: &str = "26.4.1";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Live progress update emitted while `horizon-prepare --prepare --complete --progress json` runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResourcePrepareProgress {
+    pub message: String,
+    pub fraction: f64,
+}
+
+/// How Horizon prepared resources were satisfied prior to launching `horizon-client`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceResolutionSource {
+    AlreadyPrepared,
+    LinkedExisting(PathBuf),
+    ReusedExisting(PathBuf),
+    PreparedLocally,
+    SkippedNoPreparer,
+}
+
+/// Resolved Horizon resources directory ready for `--resources <dir>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedResources {
+    pub resources_dir: PathBuf,
+    pub source: ResourceResolutionSource,
+}
 
 /// Supported existing Minecraft launcher installations usable by `horizon-prepare`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +99,8 @@ pub enum LauncherError {
     Manifest(#[from] ManifestError),
     #[error("horizon-client executable not found in {0}")]
     ClientBinaryNotFound(PathBuf),
+    #[error("RESOURCES_NOT_PREPARED: {0}")]
+    ResourcesNotPrepared(String),
     #[error("failed to spawn horizon-client: {0}")]
     Spawn(#[from] std::io::Error),
 }
@@ -341,9 +377,562 @@ pub fn build_horizon_launch_args(
     ]
 }
 
-/// Spawns `horizon-client` non-blockingly for one-click friend launch via Tauri IPC.
-pub fn spawn_horizon_client(
+/// Locates `horizon-prepare.exe` (Windows) or `horizon-prepare` (Unix) inside `native_client_dir`.
+pub fn locate_horizon_prepare(native_client_dir: &Path) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "horizon-prepare.exe"
+    } else {
+        "horizon-prepare"
+    };
+    let candidate = native_client_dir.join(bin_name);
+    candidate.is_file().then_some(candidate)
+}
+
+fn push_unique_dir(dest: &mut Vec<PathBuf>, dir: PathBuf) {
+    if dir.is_dir() && !dest.iter().any(|existing| existing == &dir) {
+        dest.push(dir);
+    }
+}
+
+fn has_resource_marker(dir: &Path) -> bool {
+    dir.join("horizon-resources.json").is_file() || dir.join("horizon-prepare.json").is_file()
+}
+
+fn collect_subdirs_sorted_desc(parent: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    dirs
+}
+
+/// Pure, deterministic collector for candidate Horizon prepared resource directories
+/// across `<native_client_dir>/.local/horizon-client/*` and standard Horizon Launcher
+/// `%APPDATA%` / `%LOCALAPPDATA%` / `$HOME/.local/share` locations.
+pub fn collect_horizon_resource_candidates_in(
+    native_client_dir: &Path,
+    app_data: Option<&Path>,
+    local_app_data: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut raw = Vec::new();
+
+    // 1. Local cache inside native_client_dir/.local/horizon-client/*
+    let native_local_hc = native_client_dir.join(".local").join("horizon-client");
+    for sub in collect_subdirs_sorted_desc(&native_local_hc) {
+        push_unique_dir(&mut raw, sub);
+    }
+    push_unique_dir(&mut raw, native_local_hc);
+
+    // 2. Standard Horizon Launcher data roots (%APPDATA%, %LOCALAPPDATA%, ~/.local/share)
+    let mut launcher_bases = Vec::new();
+    if let Some(roaming) = app_data {
+        launcher_bases.push(roaming.to_path_buf());
+    }
+    if let Some(local) = local_app_data {
+        if !launcher_bases.iter().any(|b| b == local) {
+            launcher_bases.push(local.to_path_buf());
+        }
+    }
+    if let Some(home) = home_dir {
+        let local_share = home.join(".local").join("share");
+        if !launcher_bases.iter().any(|b| b == &local_share) {
+            launcher_bases.push(local_share);
+        }
+    }
+
+    for base in launcher_bases {
+        let hl_root = base.join("horizon-launcher");
+        // versions/<ver>/.local/horizon-client/<mc_ver> and versions/<ver>/resources
+        let versions_dir = hl_root.join("versions");
+        let mut version_dirs = collect_subdirs_sorted_desc(&versions_dir);
+        // Prioritize matching 26.4.1 / fbf1ec3 builds first so the first check hits immediately.
+        version_dirs.sort_by_key(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if name.contains("fbf1ec3") || name.contains(TARGET_MINECRAFT_VERSION) {
+                0u8
+            } else {
+                1u8
+            }
+        });
+        for ver_dir in version_dirs {
+            let hc_dir = ver_dir.join(".local").join("horizon-client");
+            for sub in collect_subdirs_sorted_desc(&hc_dir) {
+                push_unique_dir(&mut raw, sub);
+            }
+            push_unique_dir(&mut raw, ver_dir.join("resources"));
+        }
+
+        // Top-level horizon-launcher/resources and horizon/resources
+        for res_root in [
+            hl_root.join("resources"),
+            base.join("horizon").join("resources"),
+        ] {
+            for sub in collect_subdirs_sorted_desc(&res_root) {
+                push_unique_dir(&mut raw, sub);
+            }
+            push_unique_dir(&mut raw, res_root);
+        }
+    }
+
+    // Prioritize candidates that already have Horizon's prepared resource marker JSON.
+    let mut prioritized = Vec::with_capacity(raw.len());
+    for dir in &raw {
+        if has_resource_marker(dir) {
+            prioritized.push(dir.clone());
+        }
+    }
+    for dir in raw {
+        if !prioritized.iter().any(|existing| existing == &dir) {
+            prioritized.push(dir);
+        }
+    }
+    prioritized
+}
+
+/// Collects candidate prepared Horizon resource directories from the current host environment.
+pub fn collect_horizon_resource_candidates(native_client_dir: &Path) -> Vec<PathBuf> {
+    let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let home_dir = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    collect_horizon_resource_candidates_in(
+        native_client_dir,
+        app_data.as_deref(),
+        local_app_data.as_deref(),
+        home_dir.as_deref(),
+    )
+}
+
+/// Checks whether a detected `.minecraft` or `PrismLauncher` installation contains Minecraft 26.4.1.
+pub fn find_minecraft_26_4_1_install_in(
+    installs: &[DetectedInstall],
+) -> Option<(LauncherKind, PathBuf)> {
+    for install in installs {
+        match install.kind {
+            LauncherKind::VanillaMinecraft => {
+                let ver_dir = install
+                    .root_dir
+                    .join("versions")
+                    .join(TARGET_MINECRAFT_VERSION);
+                let ver_json = ver_dir.join(format!("{TARGET_MINECRAFT_VERSION}.json"));
+                let ver_jar = ver_dir.join(format!("{TARGET_MINECRAFT_VERSION}.jar"));
+                if ver_json.is_file() && ver_jar.is_file() {
+                    return Some((LauncherKind::VanillaMinecraft, install.root_dir.clone()));
+                }
+            }
+            LauncherKind::PrismLauncher => {
+                let meta_json = install
+                    .root_dir
+                    .join("meta")
+                    .join("net.minecraft")
+                    .join(format!("{TARGET_MINECRAFT_VERSION}.json"));
+                let client_jar = install
+                    .root_dir
+                    .join("libraries")
+                    .join("com")
+                    .join("mojang")
+                    .join("minecraft")
+                    .join(TARGET_MINECRAFT_VERSION)
+                    .join(format!("minecraft-{TARGET_MINECRAFT_VERSION}-client.jar"));
+                if meta_json.is_file() || client_jar.is_file() {
+                    return Some((LauncherKind::PrismLauncher, install.root_dir.clone()));
+                }
+                let instances_dir = install.root_dir.join("instances");
+                if let Ok(entries) = fs::read_dir(&instances_dir) {
+                    for entry in entries.flatten() {
+                        let mmc_pack = entry.path().join("mmc-pack.json");
+                        if let Ok(text) = fs::read_to_string(&mmc_pack) {
+                            if text.contains(TARGET_MINECRAFT_VERSION) {
+                                return Some((
+                                    LauncherKind::PrismLauncher,
+                                    install.root_dir.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            LauncherKind::ModrinthApp => {}
+        }
+    }
+    None
+}
+
+fn is_java_25_home(java_home: &Path) -> bool {
+    let java_bin = java_home
+        .join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" });
+    if !java_bin.is_file() {
+        return false;
+    }
+    // Fast check on release file (present in all standard JDK/JRE 25 distributions).
+    if let Ok(release_txt) = fs::read_to_string(java_home.join("release")) {
+        if release_txt.contains("JAVA_VERSION=\"25.") || release_txt.contains("JAVA_VERSION=\"25\"")
+        {
+            return true;
+        }
+    }
+    let mut cmd = std::process::Command::new(&java_bin);
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(output) = cmd.output() else {
+        return false;
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    combined.contains("version \"25.") || combined.contains("version \"25\"")
+}
+
+/// Detects a Java 25 runtime home given an optional `JAVA_HOME` and candidate parent directories.
+pub fn detect_java_25_home_in(
+    java_home_env: Option<&Path>,
+    vendor_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(env_home) = java_home_env {
+        if is_java_25_home(env_home) {
+            return Some(env_home.to_path_buf());
+        }
+    }
+    for root in vendor_roots {
+        for sub in collect_subdirs_sorted_desc(root) {
+            let name = sub
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if name.contains("25") && is_java_25_home(&sub) {
+                return Some(sub);
+            }
+        }
+    }
+    None
+}
+
+/// Auto-detects a local Java 25 runtime home on this machine.
+pub fn detect_java_25_home() -> Option<PathBuf> {
+    let java_home_env = std::env::var_os("JAVA_HOME").map(PathBuf::from);
+    let mut vendor_roots = Vec::new();
+    if cfg!(windows) {
+        if let Some(pf) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+            vendor_roots.push(pf.join("Eclipse Adoptium"));
+            vendor_roots.push(pf.join("Java"));
+            vendor_roots.push(pf.join("Microsoft"));
+            vendor_roots.push(pf.join("BellSoft"));
+            vendor_roots.push(pf.join("Zulu"));
+        }
+    } else {
+        vendor_roots.push(PathBuf::from("/usr/lib/jvm"));
+    }
+    detect_java_25_home_in(java_home_env.as_deref(), &vendor_roots)
+}
+
+/// Creates a directory junction (Windows) or symlink (Unix) at `link_path` pointing to `target_path`.
+pub fn create_directory_junction(link_path: &Path, target_path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = link_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if link_path.exists() {
+        // Only replace an empty directory; never destroy populated user directories.
+        let is_empty = fs::read_dir(link_path)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            fs::remove_dir(link_path)?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "destination {} already exists and is non-empty",
+                    link_path.display()
+                ),
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(link_path)
+            .arg(target_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        if !status.success() {
+            return Err(std::io::Error::other(format!(
+                "mklink /J exited with status {status}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(target_path, link_path)
+    }
+}
+
+/// Runs `horizon-prepare --check --root <native_client_dir> --output <output_dir>` and returns
+/// `true` iff exit code is `0`.
+pub async fn run_horizon_prepare_check(
+    prepare_bin: &Path,
+    native_client_dir: &Path,
+    output_dir: &Path,
+) -> Result<bool, std::io::Error> {
+    let mut cmd = Command::new(prepare_bin);
+    cmd.arg("--check")
+        .arg("--root")
+        .arg(native_client_dir)
+        .arg("--output")
+        .arg(output_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = cmd.status().await?;
+    Ok(status.success())
+}
+
+#[derive(Debug, Deserialize)]
+struct PrepareProgressLine {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    fraction: Option<f64>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Pre-launch resource resolver:
+/// 1. Checks `<install_root>/resources` via `horizon-prepare --check`.
+/// 2. Scans candidate prepared Horizon resource directories and junction-links (or directly
+///    reuses via `--resources`) the first directory that passes `--check`.
+/// 3. If a local Minecraft 26.4.1 install (`.minecraft` or `PrismLauncher`) and Java 25 runtime
+///    are present, runs `horizon-prepare --prepare --complete --progress json` and re-verifies `--check`.
+/// 4. Otherwise returns `LauncherError::ResourcesNotPrepared` (`RESOURCES_NOT_PREPARED`).
+pub async fn resolve_or_prepare_resources_with<F>(
     install_root: &Path,
+    native_client_dir: &Path,
+    candidates: &[PathBuf],
+    mc_installs: &[DetectedInstall],
+    java_25_home: Option<&Path>,
+    mut on_progress: F,
+) -> Result<ResolvedResources, LauncherError>
+where
+    F: FnMut(ResourcePrepareProgress) + Send,
+{
+    let layout = resolve_horizon_layout(install_root);
+    let target_resources = layout.resources_dir;
+
+    let Some(prepare_bin) = locate_horizon_prepare(native_client_dir) else {
+        if target_resources.is_dir() {
+            return Ok(ResolvedResources {
+                resources_dir: target_resources,
+                source: ResourceResolutionSource::SkippedNoPreparer,
+            });
+        }
+        return Err(LauncherError::ResourcesNotPrepared(
+            "First-time setup: Open Horizon Launcher once to prepare Minecraft 26.4.1, then click JOIN SERVER again."
+                .to_owned(),
+        ));
+    };
+
+    // Fast path: <instance_dir>/resources is already valid.
+    if run_horizon_prepare_check(&prepare_bin, native_client_dir, &target_resources)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(ResolvedResources {
+            resources_dir: target_resources,
+            source: ResourceResolutionSource::AlreadyPrepared,
+        });
+    }
+
+    // Step (a): Auto-scan standard Horizon Launcher prepared resource paths.
+    for candidate in candidates {
+        if candidate == &target_resources || !candidate.is_dir() {
+            continue;
+        }
+        if run_horizon_prepare_check(&prepare_bin, native_client_dir, candidate)
+            .await
+            .unwrap_or(false)
+        {
+            info!(
+                candidate = %candidate.display(),
+                target = %target_resources.display(),
+                "found existing prepared Horizon 26.4.1 resources"
+            );
+            if create_directory_junction(&target_resources, candidate).is_ok()
+                && run_horizon_prepare_check(&prepare_bin, native_client_dir, &target_resources)
+                    .await
+                    .unwrap_or(false)
+            {
+                return Ok(ResolvedResources {
+                    resources_dir: target_resources,
+                    source: ResourceResolutionSource::LinkedExisting(candidate.clone()),
+                });
+            }
+            // Fallback with zero disk duplication: horizon-client supports --resources <valid_path>.
+            return Ok(ResolvedResources {
+                resources_dir: candidate.clone(),
+                source: ResourceResolutionSource::ReusedExisting(candidate.clone()),
+            });
+        }
+    }
+
+    // Step (b): Auto-prepare if local Minecraft 26.4.1 (.minecraft or PrismLauncher) + Java 25 exist.
+    if let (Some((mc_kind, mc_root)), Some(java_home)) =
+        (find_minecraft_26_4_1_install_in(mc_installs), java_25_home)
+    {
+        info!(
+            mc_kind = ?mc_kind,
+            mc_root = %mc_root.display(),
+            java_home = %java_home.display(),
+            output = %target_resources.display(),
+            "preparing Horizon 26.4.1 resources automatically"
+        );
+        on_progress(ResourcePrepareProgress {
+            message: "Preparing Minecraft 26.4.1 resources...".to_owned(),
+            fraction: 0.02,
+        });
+
+        let mut cmd = Command::new(&prepare_bin);
+        cmd.arg("--prepare")
+            .arg("--complete")
+            .arg("--progress")
+            .arg("json")
+            .arg("--root")
+            .arg(native_client_dir)
+            .arg("--output")
+            .arg(&target_resources)
+            .arg("--java-home")
+            .arg(java_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        match mc_kind {
+            LauncherKind::VanillaMinecraft => {
+                cmd.arg("--minecraft-dir").arg(&mc_root);
+            }
+            LauncherKind::PrismLauncher => {
+                cmd.arg("--prism-dir").arg(&mc_root);
+            }
+            LauncherKind::ModrinthApp => {}
+        }
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        if let Ok(mut child) = cmd.spawn() {
+            let mut last_fraction = 0.02_f64;
+            let mut last_message = "Preparing Minecraft 26.4.1 resources...".to_owned();
+            if let Some(stdout) = child.stdout.take() {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(parsed) = serde_json::from_str::<PrepareProgressLine>(trimmed) {
+                        if let Some(err) = parsed.error {
+                            warn!(error = %err, "horizon-prepare reported error");
+                        }
+                        if let Some(msg) = parsed.message {
+                            if !msg.trim().is_empty() {
+                                last_message = msg;
+                            }
+                        }
+                        if let Some(frac) = parsed.fraction {
+                            last_fraction = frac.clamp(0.0, 1.0);
+                        }
+                        on_progress(ResourcePrepareProgress {
+                            message: last_message.clone(),
+                            fraction: last_fraction,
+                        });
+                    }
+                }
+            }
+
+            if let Ok(status) = child.wait().await {
+                if status.success()
+                    && run_horizon_prepare_check(&prepare_bin, native_client_dir, &target_resources)
+                        .await
+                        .unwrap_or(false)
+                {
+                    on_progress(ResourcePrepareProgress {
+                        message: "Minecraft 26.4.1 resources ready".to_owned(),
+                        fraction: 1.0,
+                    });
+                    return Ok(ResolvedResources {
+                        resources_dir: target_resources,
+                        source: ResourceResolutionSource::PreparedLocally,
+                    });
+                }
+            }
+        }
+    }
+
+    // Step (c): Structured error instead of spawning horizon-client into the raw Horizon popup.
+    Err(LauncherError::ResourcesNotPrepared(
+        "First-time setup: Open Horizon Launcher once to prepare Minecraft 26.4.1, then click JOIN SERVER again."
+            .to_owned(),
+    ))
+}
+
+/// Resolves or prepares Horizon 26.4.1 resources for `install_root` using host environment paths.
+pub async fn resolve_or_prepare_resources<F>(
+    install_root: &Path,
+    client_bin: &Path,
+    on_progress: F,
+) -> Result<ResolvedResources, LauncherError>
+where
+    F: FnMut(ResourcePrepareProgress) + Send,
+{
+    let native_client_dir = client_bin.parent().unwrap_or(install_root);
+    let candidates = collect_horizon_resource_candidates(native_client_dir);
+    let mc_installs = detect_minecraft_installs();
+    let java_25 = detect_java_25_home();
+    resolve_or_prepare_resources_with(
+        install_root,
+        native_client_dir,
+        &candidates,
+        &mc_installs,
+        java_25.as_deref(),
+        on_progress,
+    )
+    .await
+}
+
+/// Spawns `horizon-client` non-blockingly for one-click friend launch via Tauri IPC,
+/// using an explicit `resources_dir` override when provided.
+pub fn spawn_horizon_client_with_resources(
+    install_root: &Path,
+    resources_override: Option<&Path>,
     player_name: &str,
     server_name: &str,
     server_addr: &str,
@@ -354,19 +943,19 @@ pub fn spawn_horizon_client(
         .client_bin
         .clone()
         .ok_or_else(|| LauncherError::ClientBinaryNotFound(install_root.to_path_buf()))?;
+    let resources_dir = resources_override
+        .map(Path::to_path_buf)
+        .unwrap_or(layout.resources_dir);
 
     let _ = fs::create_dir_all(&layout.game_dir);
     write_local_servers_dat(&layout.game_dir, server_name, server_addr)?;
 
-    let args = build_horizon_launch_args(
-        &layout.resources_dir,
-        &layout.game_dir,
-        player_name,
-        server_addr,
-    );
+    let args =
+        build_horizon_launch_args(&resources_dir, &layout.game_dir, player_name, server_addr);
 
     info!(
         bin = %client_bin.display(),
+        resources = %resources_dir.display(),
         player_name = %player_name.trim(),
         server_addr = %server_addr.trim(),
         "spawning horizon-client"
@@ -383,23 +972,37 @@ pub fn spawn_horizon_client(
     Ok(SpawnedHorizon {
         pid: Some(child.id()),
         client_bin,
-        resources_dir: layout.resources_dir,
+        resources_dir,
         game_dir: layout.game_dir,
         player_name: player_name.trim().to_owned(),
         server_addr: server_addr.trim().to_owned(),
     })
 }
 
+/// Spawns `horizon-client` non-blockingly for one-click friend launch via Tauri IPC.
+pub fn spawn_horizon_client(
+    install_root: &Path,
+    player_name: &str,
+    server_name: &str,
+    server_addr: &str,
+) -> Result<SpawnedHorizon, LauncherError> {
+    spawn_horizon_client_with_resources(install_root, None, player_name, server_name, server_addr)
+}
+
 /// Spawns `horizon-client` pointed at `127.0.0.1:<local_port>`, watches its exit code, and
 /// automatically uploads crash output over `duke-link/status/1` on non-zero exit.
-pub async fn launch_and_watch_horizon(
+pub async fn launch_and_watch_horizon<F>(
     install_root: &Path,
     username: &str,
     server_name: &str,
     local_port: u16,
     endpoint: &Endpoint,
     server_addr: &EndpointAddr,
-) -> Result<LaunchOutcome, LauncherError> {
+    on_prepare_progress: F,
+) -> Result<LaunchOutcome, LauncherError>
+where
+    F: FnMut(ResourcePrepareProgress) + Send,
+{
     validate_username(username)?;
     let host_port = format!("127.0.0.1:{local_port}");
     let layout = resolve_horizon_layout(install_root);
@@ -410,8 +1013,11 @@ pub async fn launch_and_watch_horizon(
         .client_bin
         .ok_or_else(|| LauncherError::ClientBinaryNotFound(install_root.to_path_buf()))?;
 
+    let resolved =
+        resolve_or_prepare_resources(install_root, &client_bin, on_prepare_progress).await?;
+
     let args = build_horizon_launch_args(
-        &layout.resources_dir,
+        &resolved.resources_dir,
         &layout.game_dir,
         username,
         &host_port,
@@ -419,6 +1025,8 @@ pub async fn launch_and_watch_horizon(
 
     info!(
         bin = %client_bin.display(),
+        resources = %resolved.resources_dir.display(),
+        source = ?resolved.source,
         %username,
         %host_port,
         "launching horizon-client"

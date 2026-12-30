@@ -17,6 +17,8 @@ import {
 const DEFAULT_REV = "fbf1ec3";
 const POLL_INTERVAL_MS = 15_000;
 const USERNAME_PATTERN = /^[A-Za-z0-9_]{3,16}$/;
+const RESOURCES_NOT_PREPARED_TOKEN = "RESOURCES_NOT_PREPARED";
+const HORIZON_LAUNCHER_URL = "https://playhorizon.dev";
 
 interface ToastMessage {
   id: number;
@@ -58,6 +60,7 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [savingAdv, setSavingAdv] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [needsResourceSetup, setNeedsResourceSetup] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const showToast = useCallback(
@@ -227,6 +230,7 @@ export function App() {
     }
 
     setBusy(true);
+    setNeedsResourceSetup(false);
     setSyncProgress(null);
     try {
       await invokeCommand<ClientBootstrapState>("save_config", {
@@ -241,7 +245,12 @@ export function App() {
         showToast("Session ended unexpectedly; crash report uploaded.", "error");
       }
     } catch (err) {
-      showToast(String(err), "error");
+      const message = String(err);
+      if (message.includes(RESOURCES_NOT_PREPARED_TOKEN)) {
+        setNeedsResourceSetup(true);
+      } else {
+        showToast(message, "error");
+      }
     } finally {
       setBusy(false);
       setSyncProgress(null);
@@ -411,13 +420,17 @@ export function App() {
           <div className="sync-strip">
             <div className="sync-strip-header">
               <span>
-                {syncProgress.current_file
-                  ? `Updating ${syncProgress.current_file}`
-                  : "Updating game files..."}
+                {syncProgress.stage === "prepare"
+                  ? syncProgress.current_file ||
+                    "Preparing Minecraft 26.4.1 resources..."
+                  : syncProgress.current_file
+                    ? `Updating ${syncProgress.current_file}`
+                    : "Updating game files..."}
               </span>
               <span className="sync-strip-meta">
-                {syncProgress.files_done}/{syncProgress.files_total} ·{" "}
-                {syncProgress.mbps.toFixed(1)} MB/s
+                {syncProgress.stage === "prepare"
+                  ? `${syncPercent}%`
+                  : `${syncProgress.files_done}/${syncProgress.files_total} · ${syncProgress.mbps.toFixed(1)} MB/s`}
               </span>
             </div>
             <div className="sync-track">
@@ -426,6 +439,23 @@ export function App() {
                 style={{ width: `${Math.max(4, syncPercent)}%` }}
               />
             </div>
+          </div>
+        )}
+
+        {needsResourceSetup && (
+          <div className="setup-banner" role="alert">
+            <span>
+              First-time setup: Open Horizon Launcher once to prepare Minecraft
+              26.4.1, then click JOIN SERVER again.
+            </span>
+            <a
+              className="setup-banner-link"
+              href={HORIZON_LAUNCHER_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Get Horizon Launcher
+            </a>
           </div>
         )}
 

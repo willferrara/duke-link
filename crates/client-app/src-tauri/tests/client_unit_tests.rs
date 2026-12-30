@@ -4,9 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use duke_link_client::deeplink::{apply_deep_link_ticket, parse_dukelink_url, DeepLinkAction};
 use duke_link_client::launcher::{
-    build_horizon_launch_args, detect_horizon_installs_in, detect_minecraft_installs_in,
-    encode_servers_dat_nbt, locate_horizon_client, resolve_horizon_layout, validate_username,
-    write_local_servers_dat, LauncherKind,
+    build_horizon_launch_args, collect_horizon_resource_candidates_in, create_directory_junction,
+    detect_horizon_installs_in, detect_java_25_home_in, detect_minecraft_installs_in,
+    encode_servers_dat_nbt, find_minecraft_26_4_1_install_in, locate_horizon_client,
+    resolve_horizon_layout, resolve_or_prepare_resources_with, validate_username,
+    write_local_servers_dat, DetectedInstall, LauncherError, LauncherKind,
+    RESOURCES_NOT_PREPARED_CODE,
 };
 use duke_link_client::settings::{
     default_relay_ticket, load_profile, load_settings, save_profile_atomic, ClientSettings,
@@ -491,4 +494,141 @@ fn test_baked_default_omen_ticket_is_valid() {
     );
 
     let _ = fs::remove_dir_all(&empty_dir);
+}
+
+#[test]
+fn test_resource_candidate_discovery_junction_and_prereq_detection() {
+    let root = make_temp_dir("resource_resolver");
+    let native_dir = root
+        .join("instance")
+        .join("game")
+        .join("dist")
+        .join("native-client");
+    let app_data = root.join("Roaming");
+    let local_app_data = root.join("Local");
+
+    // Create older 26.3 prepared dir and target 26.4.1 fbf1ec3 prepared dir.
+    let old_res = app_data
+        .join("horizon-launcher")
+        .join("versions")
+        .join("nightly-2026-11-21-f037744")
+        .join(".local")
+        .join("horizon-client")
+        .join("26.3");
+    let target_res = app_data
+        .join("horizon-launcher")
+        .join("versions")
+        .join("nightly-2026-12-29-fbf1ec3")
+        .join(".local")
+        .join("horizon-client")
+        .join("26.4.1");
+    let native_local_res = native_dir
+        .join(".local")
+        .join("horizon-client")
+        .join("26.4.1");
+
+    fs::create_dir_all(&old_res).expect("create old_res");
+    fs::create_dir_all(&target_res).expect("create target_res");
+    fs::create_dir_all(&native_local_res).expect("create native_local_res");
+    fs::write(
+        target_res.join("horizon-resources.json"),
+        br#"{"mc":"26.4.1"}"#,
+    )
+    .expect("write target marker");
+
+    let candidates = collect_horizon_resource_candidates_in(
+        &native_dir,
+        Some(&app_data),
+        Some(&local_app_data),
+        None,
+    );
+    assert!(
+        candidates.contains(&target_res),
+        "must discover Horizon Launcher 26.4.1 resources"
+    );
+    assert!(
+        candidates.contains(&native_local_res),
+        "must discover native_client/.local/horizon-client/26.4.1"
+    );
+    assert_eq!(
+        candidates.first(),
+        Some(&target_res),
+        "marked 26.4.1 fbf1ec3 candidate must be prioritized first"
+    );
+
+    // Verify junction linking creates a working link to target_res with zero duplication.
+    let link_path = root.join("instance").join("resources");
+    create_directory_junction(&link_path, &target_res).expect("create directory junction");
+    assert!(
+        link_path.join("horizon-resources.json").is_file(),
+        "junction must expose horizon-resources.json"
+    );
+
+    // Verify Minecraft 26.4.1 detection for Vanilla .minecraft and PrismLauncher.
+    let mc_root = app_data.join(".minecraft");
+    let mc_ver = mc_root.join("versions").join("26.4.1");
+    fs::create_dir_all(&mc_ver).expect("create .minecraft 26.4.1");
+    fs::write(mc_ver.join("26.4.1.json"), b"{}").expect("write 26.4.1.json");
+    fs::write(mc_ver.join("26.4.1.jar"), b"jar").expect("write 26.4.1.jar");
+
+    let detected_mc = find_minecraft_26_4_1_install_in(&[DetectedInstall {
+        kind: LauncherKind::VanillaMinecraft,
+        root_dir: mc_root.clone(),
+        assets_dir: None,
+    }]);
+    assert_eq!(detected_mc, Some((LauncherKind::VanillaMinecraft, mc_root)));
+
+    let prism_root = app_data.join("PrismLauncher");
+    let prism_meta = prism_root.join("meta").join("net.minecraft");
+    fs::create_dir_all(&prism_meta).expect("create prism meta");
+    fs::write(prism_meta.join("26.4.1.json"), b"{}").expect("write prism 26.4.1.json");
+    let detected_prism = find_minecraft_26_4_1_install_in(&[DetectedInstall {
+        kind: LauncherKind::PrismLauncher,
+        root_dir: prism_root.clone(),
+        assets_dir: None,
+    }]);
+    assert_eq!(
+        detected_prism,
+        Some((LauncherKind::PrismLauncher, prism_root))
+    );
+
+    // Verify Java 25 detection via standard release file.
+    let fake_jdk = root.join("Eclipse Adoptium").join("jdk-25.0.5-hotspot");
+    let java_bin_name = if cfg!(windows) { "java.exe" } else { "java" };
+    fs::create_dir_all(fake_jdk.join("bin")).expect("create fake jdk bin");
+    fs::write(fake_jdk.join("bin").join(java_bin_name), b"").expect("write fake java bin");
+    fs::write(fake_jdk.join("release"), b"JAVA_VERSION=\"25.0.5\"\n").expect("write release file");
+
+    let found_java = detect_java_25_home_in(None, &[root.join("Eclipse Adoptium")]);
+    assert_eq!(found_java, Some(fake_jdk));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_resources_not_prepared_error_path() {
+    let root = make_temp_dir("resources_not_prepared");
+    let install_root = root.join("instance");
+    let native_dir = install_root.join("game").join("dist").join("native-client");
+    fs::create_dir_all(&native_dir).expect("create native_dir");
+
+    let err = resolve_or_prepare_resources_with(&install_root, &native_dir, &[], &[], None, |_| {})
+        .await
+        .expect_err("missing resources without preparer or candidates must fail");
+
+    assert!(
+        matches!(err, LauncherError::ResourcesNotPrepared(_)),
+        "expected ResourcesNotPrepared, got {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.starts_with(RESOURCES_NOT_PREPARED_CODE),
+        "error string must carry RESOURCES_NOT_PREPARED prefix: {msg}"
+    );
+    assert!(
+        msg.contains("Horizon Launcher") && msg.contains("26.4.1"),
+        "error string must include friend setup guidance: {msg}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }
